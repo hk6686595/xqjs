@@ -1,6 +1,7 @@
 package com.xq.assist.engine
 
 import android.content.Context
+import com.xq.assist.capture.GameSource
 import com.xq.assist.core.Pieces
 
 /**
@@ -21,6 +22,8 @@ data class AnalysisSettings(
     val saveDiagnosticFrame: Boolean = false,
     /** 是否在棋子右下角显示「棋名 + 置信度」。 */
     val showCellLabels: Boolean = true,
+    /** 当前识别的游戏；决定加载哪一套棋子模板。 */
+    val gameSource: GameSource = GameSource.TIAN_TIAN,
 ) {
     fun effectiveThreads(): Int =
         if (threads > 0) threads.coerceIn(1, 8)
@@ -86,6 +89,7 @@ object SettingsStore {
     private const val KEY_FORCED_SIDE = "forced_side_to_move"
     private const val KEY_DIAG_PNG = "save_diagnostic_png"
     private const val KEY_CELL_LABELS = "show_cell_labels"
+    private const val KEY_GAME_SOURCE = "game_source"
 
     fun load(context: Context): AnalysisSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -115,6 +119,9 @@ object SettingsStore {
             forcedSideToMove = validSide(forcedSide, defaults.forcedSideToMove),
             saveDiagnosticFrame = prefs.getBoolean(KEY_DIAG_PNG, defaults.saveDiagnosticFrame),
             showCellLabels = prefs.getBoolean(KEY_CELL_LABELS, defaults.showCellLabels),
+            gameSource = GameSource.fromKey(
+                prefs.getString(KEY_GAME_SOURCE, defaults.gameSource.key),
+            ),
         )
     }
 
@@ -128,6 +135,7 @@ object SettingsStore {
             .putInt(KEY_FORCED_SIDE, settings.forcedSideToMove)
             .putBoolean(KEY_DIAG_PNG, settings.saveDiagnosticFrame)
             .putBoolean(KEY_CELL_LABELS, settings.showCellLabels)
+            .putString(KEY_GAME_SOURCE, settings.gameSource.key)
             .apply()
     }
 

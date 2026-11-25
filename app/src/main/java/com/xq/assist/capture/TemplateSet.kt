@@ -360,6 +360,25 @@ class TemplateSet private constructor(
             return TemplateSet(map, PieceNet.load(assets))
         }
 
+        /** 按游戏来源加载它自己的模板目录。 */
+        fun load(assets: AssetManager, source: GameSource): TemplateSet =
+            load(assets, source.templateDir)
+
+        /**
+         * 某来源的模板是否已经就位（assets 里至少有模板图）。
+         *
+         * JJ 象棋的模板需要从实机截图另切一套；还没切时不能悄悄退回天天象棋的
+         * 模板——两套棋子画法完全不同，硬套只会读出一盘乱子。
+         */
+        fun available(assets: AssetManager, source: GameSource): Boolean {
+            val files = try {
+                assets.list(source.templateDir) ?: emptyArray()
+            } catch (t: Throwable) {
+                return false
+            }
+            return files.any { it.endsWith(".png", ignoreCase = true) }
+        }
+
         private fun loadGray(assets: AssetManager, path: String): FloatArray? {
             val decoded = try {
                 assets.open(path).use { BitmapFactory.decodeStream(it) }

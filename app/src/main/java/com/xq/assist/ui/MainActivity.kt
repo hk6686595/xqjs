@@ -16,6 +16,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.xq.assist.capture.GameSource
+import com.xq.assist.capture.TemplateSet
 import com.xq.assist.core.Board
 import com.xq.assist.core.Fen
 import com.xq.assist.core.Iccs
@@ -55,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var btnForcedSide: Button
     private lateinit var btnDiagnostics: Button
     private lateinit var btnCellLabels: Button
+    private lateinit var btnGameSource: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -178,6 +181,11 @@ class MainActivity : Activity() {
                 updateSettings { it.copy(showCellLabels = !it.showCellLabels) }
             }
         }
+        btnGameSource = Button(this).apply {
+            setOnClickListener {
+                updateSettings { it.copy(gameSource = GameSource.cycle(it.gameSource)) }
+            }
+        }
 
         val settingsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -189,6 +197,7 @@ class MainActivity : Activity() {
         val settingsRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            addView(btnGameSource)
             addView(btnPlayerSide)
             addView(btnForcedSide)
             addView(btnCellLabels)
@@ -245,9 +254,14 @@ class MainActivity : Activity() {
         btnForcedSide.text = "轮走 ${AnalysisSettings.sideLabel(settings.forcedSideToMove)}"
         btnCellLabels.text = "标注 ${if (settings.showCellLabels) "开" else "关"}"
         btnDiagnostics.text = "诊断帧 ${if (settings.saveDiagnosticFrame) "开" else "关"}"
+        // 模板缺失的来源标出「缺模板」，避免用户切过去后一头雾水。
+        val hasTemplates = TemplateSet.available(assets, settings.gameSource)
+        btnGameSource.text = "识别 " + settings.gameSource.label +
+            if (hasTemplates) "" else "（缺模板）"
     }
 
     private fun settingsSummary(): String = buildString {
+        append("识别 ${settings.gameSource.label} · ")
         append("思考 ${settings.movetimeMs}ms · ")
         append(AnalysisSettings.threadsLabel(settings.threads))
         append(" · Hash ${settings.hashMb}MB\n")

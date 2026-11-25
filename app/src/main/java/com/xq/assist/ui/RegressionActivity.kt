@@ -10,6 +10,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.xq.assist.capture.Calibration
 import com.xq.assist.capture.CalibrationRefiner
+import com.xq.assist.capture.GameSource
 import com.xq.assist.capture.Recognizer
 import com.xq.assist.capture.TemplateSet
 import com.xq.assist.core.Pieces
@@ -114,7 +115,9 @@ class RegressionActivity : Activity() {
     private fun runAll(): String {
         val sb = StringBuilder()
         val tplStart = System.nanoTime()
-        val templates = TemplateSet.load(assets)
+        // 自测永远针对天天象棋那套模板（回归截图就是它），
+        // 与主界面当前选的「识别目标」无关。
+        val templates = TemplateSet.load(assets, GameSource.TIAN_TIAN)
         val tplMs = (System.nanoTime() - tplStart) / 1_000_000
         sb.append(
             "模板 ${templates.pieceCount} 类 / ${templates.sampleCount} 张，" +

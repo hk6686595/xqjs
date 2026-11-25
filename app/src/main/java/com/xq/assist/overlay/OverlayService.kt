@@ -20,6 +20,7 @@ import com.xq.assist.capture.Calibration
 import com.xq.assist.capture.CalibrationPicker
 import com.xq.assist.capture.CalibrationRefiner
 import com.xq.assist.capture.CalibrationStore
+import com.xq.assist.capture.GameSource
 import com.xq.assist.capture.Recognition
 import com.xq.assist.capture.Recognizer
 import com.xq.assist.capture.TemplateSet
@@ -77,6 +78,10 @@ class OverlayService : Service() {
 
     @Volatile
     private var templates: TemplateSet? = null
+
+    /** [templates] 是按哪个游戏加载的；切换游戏后必须重载。 */
+    @Volatile
+    private var templatesSource: GameSource? = null
 
     @Volatile
     private var settings = AnalysisSettings()
@@ -300,11 +305,14 @@ class OverlayService : Service() {
     // ---------------------------------------------------------------- 预热
 
     private fun ensureTemplates(): TemplateSet {
-        templates?.let { return it }
+        val source = settings.gameSource
+        templates?.let { if (templatesSource == source) return it }
         synchronized(this) {
-            templates?.let { return it }
-            val loaded = TemplateSet.load(assets)
+            templates?.let { if (templatesSource == source) return it }
+            // 切换游戏时必须重载：两套棋子画法完全不同，缓存不能跨游戏复用。
+            val loaded = TemplateSet.load(assets, source)
             templates = loaded
+            templatesSource = source
             return loaded
         }
     }
@@ -316,7 +324,11 @@ class OverlayService : Service() {
         Thread {
             var error: String? = null
             try {
-                ensureTemplates()
+                if (TemplateSet.available(assets, settings.gameSource)) {
+                    ensureTemplates()
+                } else {
+                    error = "缺少「${settings.gameSource.label}」的棋子模板"
+                }
                 if (NnueAssets.isReady(this)) {
                     EngineHolder.warmUp(this, settings)
                 } else {
@@ -351,6 +363,17 @@ class OverlayService : Service() {
             return
         }
         settings = SettingsStore.load(this)
+
+        // 当前选中的游戏还没有自己的模板时，明确拒绝分析。
+        // 绝不能退回另一套模板——两套棋子画法不同，硬套只会读出一盘错子。
+        if (!TemplateSet.available(assets, settings.gameSource)) {
+            toast(
+                "缺少「${settings.gameSource.label}」的棋子模板；" +
+                    "请先用它的实机截图切模板，或把识别目标切回天天象棋",
+            )
+            return
+        }
+
         val candidates = CalibrationStore(this)
             .candidatesFor(capture.captureWidth, capture.captureHeight)
         if (candidates.isEmpty()) {

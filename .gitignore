@@ -11,6 +11,9 @@ captures/
 app/src/main/jniLibs/**/libpikafish.so
 *.nnue
 
+# 第三方 APK（只用于取素材，不入库）
+*.apk
+
 # 工具/编辑器本地状态
 .commandcode/
 .vscode/

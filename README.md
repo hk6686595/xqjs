@@ -50,6 +50,42 @@ MLP 在半对齐网格上过度自信。
 > 回退固定阈值 0.05）。实测（8 页 × 偏移 0/1/2/3px）整盘逐格全对从
 > 20/32 提升到 25/32，0px 基线从 6/8 提升到 **8/8**，阵营错误归零。
 
+## 支持的游戏
+
+主界面「识别」按钮切换识别目标，各自用一套独立的棋子模板：
+
+| 游戏 | 包名 | 模板目录 | 状态 |
+|---|---|---|---|
+| 天天象棋 | `com.tencent.tmgp.chess` | `assets/templates` | 已内置 175 张样本 |
+| JJ 象棋 | `cn.jj.chess` | `assets/templates_jj` | **待切模板** |
+
+两套模板不能混用：字形、描边、棋子底色、立体感完全不同，硬套只会读出
+一盘错子。所以切到某个游戏但它的模板还没就位时，「识别」按钮会显示
+「缺模板」，点「分」也会明确拒绝而不是给出错误局面。
+
+### JJ 象棋：从实机截图切模板
+
+JJ 象棋的 APK（Unity 2022.3）里棋子是图集纹理 + 3D prefab，不是渲染好的单颗
+棋子图；直接导出的美术资源与屏幕上的实际样子（缩放、描边、叠字）对不上。
+所以和天天象棋一样，**从实机截图切模板**：
+
+```powershell
+# 1) 在 JJ 象棋里截一张开局/对局画面，存成 jj-opening.png
+# 2) 先核对定标（打印每格像素，确认网格对齐）
+pwsh -c "python tools\make_templates.py --shot jj-opening.png --corners 67,330,831,1190 --grid"
+
+# 3) 切模板并写入 assets/templates_jj
+python tools\make_templates.py --shot jj-opening.png --corners 67,330,831,1190 `
+    --label "0,0=br;1,0=bh;2,0=be;3,0=ba;4,0=bk;5,0=ba;6,0=be;7,0=bh;8,0=br;..." `
+    --build --dir templates_jj
+```
+
+`--dir` 相对于 `安卓端/app/src/main/assets/`。需要覆盖多个页面（残局/对局/
+不同皮肤）时用 `--append` 追加样本，编号会自动接在已有样本之后。
+
+> 标注格式与天天象棋完全一致：`x,y=棋子码`，棋子码见 `Pieces.code()`
+> （`rk/rr/rc/rh/re/ra/rp` 红方，`bk/br/bc/bh/be/ba/bp` 黑方）。
+
 ## 前置
 
 - JDK 17+（已在 JDK 21 上验证）
