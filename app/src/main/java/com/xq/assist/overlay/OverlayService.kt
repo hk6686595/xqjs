@@ -265,7 +265,15 @@ class OverlayService : Service() {
         isShowing = true
 
         warmUpAsync()
-        toast("悬浮提示已开启：点「分」分析")
+        // 标注关掉时明确说一声：它是「分」分析后最主要的核对手段，
+        // 用户很容易在不知情的情况下把它关了，然后以为功能坏了。
+        toast(
+            if (settings.showCellLabels) {
+                "悬浮提示已开启：点「分」分析"
+            } else {
+                "悬浮提示已开启（棋子标注已关闭，可在主界面「标注」里打开）"
+            },
+        )
     }
 
     private fun hideOverlay() {
@@ -581,12 +589,13 @@ class OverlayService : Service() {
                 }
                 main.post {
                     if (token == analysisToken) {
+                        // 识别一出来就带上逐格「棋名 + 置信度」，一次调用完成，
+                        // 避免 update()/setCells() 分开调用时被后续重绘覆盖。
                         hintView?.update(
                             usedCalibration, result.flipped, null, emptyList(), "",
                             earlyNotice,
+                            cells = result.cells,
                         )
-                        // 识别一出来就显示逐格「棋名 + 置信度」，方便核对。
-                        hintView?.setCells(result.cells)
                     }
                 }
 
@@ -604,6 +613,7 @@ class OverlayService : Service() {
                             hintView?.update(
                                 usedCalibration, result.flipped, null, emptyList(), "",
                                 "识别不可靠：$gridIssue",
+                                cells = result.cells,
                             )
                         }
                     }
@@ -621,6 +631,7 @@ class OverlayService : Service() {
                             hintView?.update(
                                 usedCalibration, result.flipped, null, emptyList(), "",
                                 "识别不可靠：$sceneIssue",
+                                cells = result.cells,
                             )
                         }
                     }
@@ -635,6 +646,7 @@ class OverlayService : Service() {
                             hintView?.update(
                                 usedCalibration, result.flipped, null, emptyList(), "",
                                 "识别不可靠：$playableReason",
+                                cells = result.cells,
                             )
                         }
                     }
@@ -647,6 +659,7 @@ class OverlayService : Service() {
                             hintView?.update(
                                 usedCalibration, result.flipped, null, emptyList(), "",
                                 "${who}方无合法着法（死局）",
+                                cells = result.cells,
                             )
                         }
                     }
@@ -736,6 +749,9 @@ class OverlayService : Service() {
                             notice,
                             infoLines,
                             sideText,
+                            // 箭头出来了，逐格「棋名 + 置信度」也一起重设，
+                            // 保证任何一条分支都不会把标注弄丢。
+                            cells = result.cells,
                         )
                     }
                 }

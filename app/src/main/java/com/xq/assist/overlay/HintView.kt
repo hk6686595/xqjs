@@ -152,6 +152,7 @@ class HintView(context: Context) : View(context) {
         notice: String?,
         infoLines: List<String> = emptyList(),
         sideText: String = "",
+        cells: List<CellGuess>? = null,
     ) {
         this.calibration = calibration
         this.flipped = flipped
@@ -161,10 +162,15 @@ class HintView(context: Context) : View(context) {
         this.notice = notice
         this.infoLines = infoLines
         this.sideText = sideText
+        // 传 null 表示「保留现有标注」，传空列表表示「清空」。
+        // 之前依赖 update()/setCells() 两次独立调用，一旦某个分支只调了
+        // update()，标注就会停在旧值或空值上。
+        if (cells != null) this.cellGuesses = cells.toList()
         android.util.Log.i(
             "XqHint",
             "update notice=$notice view=${width}x${height} " +
-                "calImg=${calibration?.imageWidth}x${calibration?.imageHeight}",
+                "calImg=${calibration?.imageWidth}x${calibration?.imageHeight} " +
+                "cells=${cellGuesses.size} showLabels=$showCellLabels",
         )
         invalidate()
     }
