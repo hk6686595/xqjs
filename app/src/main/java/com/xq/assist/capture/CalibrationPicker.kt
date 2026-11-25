@@ -42,11 +42,17 @@ object CalibrationPicker {
         templates: TemplateSet,
         playerSide: Int = Recognizer.SIDE_AUTO,
         forcedSide: Int = Recognizer.SIDE_AUTO,
+        emptyDarkRatioMax: Float = 0.08f,
+        sampleRadius: Float = Recognizer.SAMPLE_RADIUS,
+        usePieceNet: Boolean = true,
     ): List<Candidate> {
         val out = ArrayList<Candidate>(calibrations.size)
         for (calibration in calibrations) {
             val recognition = Recognizer.recognize(
                 image, calibration, templates, playerSide, forcedSide,
+                emptyDarkRatioMax = emptyDarkRatioMax,
+                sampleRadius = sampleRadius,
+                usePieceNet = usePieceNet,
             )
             val candidate = score(calibration, recognition)
             out.add(candidate)

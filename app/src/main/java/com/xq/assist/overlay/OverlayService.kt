@@ -478,6 +478,9 @@ class OverlayService : Service() {
                     tpl,
                     settings.playerSide,
                     settings.forcedSideToMove,
+                    settings.gameSource.emptyDarkRatioMax,
+                    settings.gameSource.sampleRadius,
+                    settings.gameSource.usePieceNet,
                 )
                 var chosen = CalibrationPicker.best(evaluated)
                 var usedCalibration = chosen?.calibration ?: candidates.first()
@@ -517,6 +520,8 @@ class OverlayService : Service() {
                             start = seedCal,
                             templates = tpl,
                             maxSeconds = AUTO_REFINE_SECONDS,
+                            emptyDarkRatioMax = settings.gameSource.emptyDarkRatioMax,
+                            radiusFrac = settings.gameSource.sampleRadius,
                             shouldCancel = {
                                 cancelRequested || token != analysisToken || !isShowing
                             },
@@ -534,6 +539,9 @@ class OverlayService : Service() {
                             tpl,
                             settings.playerSide,
                             settings.forcedSideToMove,
+                            emptyDarkRatioMax = settings.gameSource.emptyDarkRatioMax,
+                            sampleRadius = settings.gameSource.sampleRadius,
+                            usePieceNet = settings.gameSource.usePieceNet,
                         )
                         Log.i(
                             TAG,

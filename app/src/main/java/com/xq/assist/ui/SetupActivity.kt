@@ -15,6 +15,7 @@ import com.xq.assist.capture.Calibration
 import com.xq.assist.capture.CalibrationRefiner
 import com.xq.assist.capture.CalibrationStore
 import com.xq.assist.capture.TemplateSet
+import com.xq.assist.engine.SettingsStore
 import com.xq.assist.service.ScreenCaptureService
 
 /**
@@ -208,11 +209,14 @@ class SetupActivity : Activity() {
             var result: CalibrationRefiner.Result? = null
             var error: String? = null
             try {
-                val tpl = templates ?: TemplateSet.load(assets).also { templates = it }
+                val source = SettingsStore.load(this@SetupActivity).gameSource
+                val tpl = templates ?: TemplateSet.load(assets, source).also { templates = it }
                 result = CalibrationRefiner.refine(
                     image = bitmap,
                     start = start,
                     templates = tpl,
+                    emptyDarkRatioMax = source.emptyDarkRatioMax,
+                    radiusFrac = source.sampleRadius,
                     maxSeconds = CalibrationRefiner.DEFAULT_MAX_SECONDS,
                     shouldCancel = {
                         refineCancelled || generation != pickGeneration

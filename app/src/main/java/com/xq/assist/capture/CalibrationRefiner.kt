@@ -30,6 +30,18 @@ object CalibrationRefiner {
 
     data class Result(val calibration: Calibration, val reason: String?)
 
+    /**
+     * 当前精修使用的判空阈值。
+     *
+     * 精修的调用链很深（refine → search/fastSeed/fastPolish → evaluate/
+     * fastAlignment），逐个透传参数会把 8 个私有函数的签名都改一遍。
+     * 精修本身是单线程串行的，用 ThreadLocal 传这一个数值最省事。
+     */
+    private val emptyThreshold = ThreadLocal.withInitial { 0.08f }
+
+    /** 当前精修使用的取样半径（必须与切模板时一致，见 GameSource.sampleRadius）。 */
+    private val sampleRadius = ThreadLocal.withInitial { 0.34f }
+
     private class Evaluation(
         val count: Int,
         val mean: Float,
@@ -46,7 +58,11 @@ object CalibrationRefiner {
         maxCandidates: Int = 24,
         maxSeconds: Double = DEFAULT_MAX_SECONDS,
         shouldCancel: (() -> Boolean)? = null,
+        emptyDarkRatioMax: Float = 0.08f,
+        radiusFrac: Float = 0.34f,
     ): Result {
+        emptyThreshold.set(emptyDarkRatioMax)
+        sampleRadius.set(radiusFrac)
         val deadline = System.nanoTime() +
             (maxSeconds * 1_000_000_000.0).toLong()
 
@@ -240,7 +256,11 @@ object CalibrationRefiner {
         val recognition = try {
             // 精修候选共用同一帧，场景亮度检查在调用方已经做过，没必要每个
             // 候选都重读整块棋盘（满盘约 70 万像素）。
-            Recognizer.recognize(image, calibration, templates, checkScene = false)
+            Recognizer.recognize(
+                image, calibration, templates,
+                checkScene = false,
+                emptyDarkRatioMax = emptyThreshold.get(),
+            )
         } catch (t: Throwable) {
             return Evaluation(0, 0f, 0, 0f, "识别异常：${t.message}", calibration)
         }
@@ -286,7 +306,7 @@ object CalibrationRefiner {
         val w = image.width
         val h = image.height
         val (cw, ch) = calibration.cellSize(w, h)
-        val radius = min(cw, ch) * Recognizer.SAMPLE_RADIUS
+        val radius = min(cw, ch) * sampleRadius.get()
         val size = TemplateSet.FAST_TPL_SIZE
 
         var sum = 0.0
@@ -294,7 +314,7 @@ object CalibrationRefiner {
         for (y in 0 until Board.ROWS) {
             for (x in 0 until Board.COLS) {
                 val (cx, cy) = calibration.point(x, y, w, h)
-                if (Recognizer.isCellEmpty(image, cx, cy, radius)) continue
+                if (Recognizer.isCellEmpty(image, cx, cy, radius, emptyThreshold.get())) continue
                 val patch = Recognizer.patchAt(image, cx, cy, radius, size) ?: continue
                 sum += templates.fastBestScore(patch)
                 count++

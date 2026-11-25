@@ -26,6 +26,8 @@ object Recognizer {
     const val SIDE_AUTO = -1
 
     private const val DARK_LUM = 120f
+
+    /** 默认判空门槛；按游戏来源可覆盖（见 [GameSource.emptyDarkRatioMax]）。 */
     private const val EMPTY_DARK_RATIO_MAX = 0.08f
     private const val OCR_RESCUE_MIN_CONF = 0.70f
     private const val WEAK_MATCH_CONF = 0.20f
@@ -110,11 +112,14 @@ object Recognizer {
         playerSide: Int = SIDE_AUTO,
         forcedSide: Int = SIDE_AUTO,
         checkScene: Boolean = true,
+        emptyDarkRatioMax: Float = EMPTY_DARK_RATIO_MAX,
+        sampleRadius: Float = SAMPLE_RADIUS,
+        usePieceNet: Boolean = true,
     ): Recognition {
         val width = bitmap.width
         val height = bitmap.height
         val (cw, ch) = calibration.cellSize(width, height)
-        val radius = min(cw, ch) * SAMPLE_RADIUS
+        val radius = min(cw, ch) * sampleRadius
         // 精修会对同一帧评估几十个候选，场景亮度只需在最终识别时看一次。
         val sceneIssues = if (checkScene) sceneIssues(bitmap, calibration) else emptyList()
 
@@ -129,9 +134,9 @@ object Recognizer {
                     cells.add(CellGuess(x, y, Pieces.EMPTY, 0f))
                     continue
                 }
-                if (sample.darkRatio < EMPTY_DARK_RATIO_MAX) {
+                if (sample.darkRatio < emptyDarkRatioMax) {
                     cells.add(
-                        CellGuess(x, y, Pieces.EMPTY, emptyConfidence(sample.darkRatio)),
+                        CellGuess(x, y, Pieces.EMPTY, emptyConfidence(sample.darkRatio, emptyDarkRatioMax)),
                     )
                     continue
                 }
@@ -164,7 +169,7 @@ object Recognizer {
                     )
                     alignmentConf = classic.confidence
 
-                    val probs = templates.net?.predictProbabilities(patch)
+                    val probs = if (usePieceNet) templates.net?.predictProbabilities(patch) else null
                     val fused = if (probs != null) {
                         fuseDistributions(probs, nccTypes, ocrTypes, templates.net)
                     } else {
@@ -359,9 +364,12 @@ object Recognizer {
      * 精修要评估几十到几百组候选网格，必须走和整盘识别完全相同的取样
      * 半径/判空规则，否则精修选出来的网格和真正识别时对不上。
      */
-    fun isCellEmpty(bitmap: Bitmap, cx: Float, cy: Float, radius: Float): Boolean {
+    fun isCellEmpty(
+        bitmap: Bitmap, cx: Float, cy: Float, radius: Float,
+        emptyDarkRatioMax: Float = EMPTY_DARK_RATIO_MAX,
+    ): Boolean {
         val sample = sample(bitmap, cx, cy, radius) ?: return true
-        return sample.darkRatio < EMPTY_DARK_RATIO_MAX
+        return sample.darkRatio < emptyDarkRatioMax
     }
 
     fun patchAt(
@@ -371,11 +379,12 @@ object Recognizer {
         return toPatch(sample, size)
     }
 
-    private fun emptyConfidence(ratio: Float): Float {
-        if (ratio < EMPTY_DARK_RATIO_MAX) {
-            return min(1f, 0.5f + 0.5f * (1f - ratio / EMPTY_DARK_RATIO_MAX))
+    private fun emptyConfidence(ratio: Float, threshold: Float = EMPTY_DARK_RATIO_MAX): Float {
+        if (ratio < threshold) {
+            return min(1f, 0.5f + 0.5f * (1f - ratio / threshold))
         }
-        val t = (ratio - EMPTY_DARK_RATIO_MAX) / (0.30f - EMPTY_DARK_RATIO_MAX)
+        val span = max(0.05f, 0.40f - threshold)
+        val t = (ratio - threshold) / span
         return max(0.5f, min(1f, 0.5f + 0.5f * t))
     }
 

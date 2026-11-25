@@ -14,6 +14,9 @@ app/src/main/jniLibs/**/libpikafish.so
 # 第三方 APK（只用于取素材，不入库）
 *.apk
 
+# 切模板用的原始截图（已复制到 app/src/debug/assets/shots_jj）
+jj-pic/
+
 # 工具/编辑器本地状态
 .commandcode/
 .vscode/

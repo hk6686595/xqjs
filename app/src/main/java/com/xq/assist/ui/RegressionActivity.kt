@@ -30,6 +30,45 @@ class RegressionActivity : Activity() {
     )
 
     private companion object {
+        /**
+         * JJ 象棋用例。四角是实测的棋盘网格边界（左,上,右,下）像素坐标，
+         * 来自最小二乘拟合（见 tools 说明）。图1 是黑方视角，识别器会自动翻转。
+         */
+        val JJ_CASES = listOf(
+            // 满盘对局（红在下）
+            Case(
+                "2.jpg", 70.22f, 665.24f, 1007.4f, 1685.2f,
+                "0,0=br;1,0=bh;2,0=be;3,0=ba;4,0=bk;5,0=ba;6,0=be;7,0=bh;8,0=br;" +
+                    "1,2=bc;7,2=bc;0,3=bp;2,3=bp;4,3=bp;6,3=bp;8,3=bp;" +
+                    "0,6=rp;2,6=rp;4,6=rp;6,6=rp;8,6=rp;1,7=rc;7,7=rc;" +
+                    "0,9=rr;1,9=rh;2,9=re;3,9=ra;4,9=rk;5,9=ra;6,9=re;7,9=rh;8,9=rr",
+            ),
+            // 满盘对局（黑方视角：屏幕上是红在上，标注写翻转后的标准方向）
+            Case(
+                "1.jpg", 70.11f, 665.04f, 1007.4f, 1684.6f,
+                "0,0=br;1,0=bh;2,0=be;3,0=ba;4,0=bk;5,0=ba;6,0=be;7,0=bh;8,0=br;" +
+                    "1,2=bc;7,2=bc;0,3=bp;2,3=bp;4,3=bp;6,3=bp;8,3=bp;" +
+                    "0,6=rp;2,6=rp;4,6=rp;6,6=rp;8,6=rp;1,7=rc;7,7=rc;" +
+                    "0,9=rr;1,9=rh;2,9=re;3,9=ra;4,9=rk;5,9=ra;6,9=re;7,9=rh;8,9=rr",
+            ),
+            // 中局
+            Case(
+                "3.jpg", 70.0f, 665.0f, 1006.8f, 1684.7f,
+                "2,0=be;3,0=ba;5,0=ba;6,0=be;7,0=br;4,1=bk;" +
+                    "2,2=bh;4,2=bc;6,2=bh;7,2=bc;" +
+                    "0,3=bp;2,3=bp;4,3=bp;6,3=bp;8,3=bp;6,5=rp;" +
+                    "0,6=rp;1,6=rc;4,6=rp;8,6=rp;" +
+                    "0,7=rc;2,7=rh;4,7=re;6,7=rh;" +
+                    "2,9=rr;3,9=ra;4,9=rk;5,9=ra;6,9=re;8,9=rr",
+            ),
+            // 第 1 关（关卡页，棋子明显更小——当前模板会失配，作为已知限制）
+            Case(
+                "4.jpg", 91.5f, 696.65f, 973.0f, 1681.2f,
+                "3,1=bk;3,3=bc;6,2=br;8,2=rc;6,4=rh;6,5=be;" +
+                    "2,8=br;4,8=bp;6,8=bp;5,9=rk",
+            ),
+        )
+
         val CASES = listOf(
             Case(
                 "level27.png", 67f, 319f, 832f, 1178f,
@@ -110,6 +149,91 @@ class RegressionActivity : Activity() {
             out[x.toInt() to y.toInt()] = Pieces.pieceFromCode(name.trim())
         }
         return out
+    }
+
+    /**
+     * JJ 象棋回归：用 4 张实机截图逐格对拍。
+     *
+     * 每张图的棋盘几何不同（关卡页棋子更小），所以这里直接给出各自实测的
+     * 四角像素坐标，而不是复用同一个定标。
+     *
+     * 已知：对局页（2/1/3）逐格全对；第 1 关那种关卡页盘子更小，
+     * 按对局页切的模板会整盘失配（下面会如实显示 FAIL）。
+     */
+    private fun appendJjSection(sb: StringBuilder) {
+        val jjTemplates = TemplateSet.load(assets, GameSource.JJ_CHESS)
+        if (jjTemplates.pieceCount == 0) {
+            sb.append("\n【JJ 象棋】缺少模板（assets/templates_jj）\n")
+            return
+        }
+        sb.append(
+            "\n【JJ 象棋】模板 ${jjTemplates.pieceCount} 类 / " +
+                "${jjTemplates.sampleCount} 张，NN=关闭（模型只用天天象棋训练过）\n",
+        )
+
+        var passed = 0
+        for (case in JJ_CASES) {
+            val bmp = try {
+                assets.open("shots_jj/${case.file}").use { BitmapFactory.decodeStream(it) }
+            } catch (t: Throwable) {
+                null
+            }
+            if (bmp == null) {
+                sb.append("SKIP ${case.file}（缺少截图）\n")
+                continue
+            }
+            val cal = Calibration.fromCorners(
+                bmp.width, bmp.height, case.tlX, case.tlY, case.brX, case.brY,
+            )
+            val result = Recognizer.recognize(
+                bmp, cal, jjTemplates,
+                emptyDarkRatioMax = GameSource.JJ_CHESS.emptyDarkRatioMax,
+                sampleRadius = GameSource.JJ_CHESS.sampleRadius,
+                usePieceNet = GameSource.JJ_CHESS.usePieceNet,
+            )
+            val expected = parseLabels(case.labels)
+            val actual = result.cells
+                .filter { it.piece != Pieces.EMPTY }
+                .associate { c -> (c.x to c.y) to c.piece }
+            val missing = expected.filterKeys { it !in actual }
+            val wrong = expected.filter { (k, v) -> actual[k] != null && actual[k] != v }
+            val extra = actual.filterKeys { it !in expected }
+            val ok = missing.isEmpty() && wrong.isEmpty() && extra.isEmpty()
+            if (ok) passed++
+
+            sb.append("${if (ok) "PASS" else "FAIL"} ${case.file}  ")
+            sb.append("子=${actual.size} 翻转=${result.flipped}\n")
+            if (missing.isNotEmpty()) {
+                sb.append("  漏检: ")
+                sb.append(
+                    missing.entries.take(5).joinToString {
+                        "(${it.key.first},${it.key.second})=${Pieces.code(it.value)}"
+                    },
+                )
+                sb.append('\n')
+            }
+            if (wrong.isNotEmpty()) {
+                sb.append("  错判: ")
+                sb.append(
+                    wrong.entries.take(5).joinToString {
+                        "(${it.key.first},${it.key.second}) 期望=${Pieces.code(it.value)}" +
+                            " 实际=${Pieces.code(actual[it.key] ?: 0)}"
+                    },
+                )
+                sb.append('\n')
+            }
+            if (extra.isNotEmpty()) {
+                sb.append("  多检: ")
+                sb.append(
+                    extra.entries.take(5).joinToString {
+                        "(${it.key.first},${it.key.second})=${Pieces.code(it.value)}"
+                    },
+                )
+                sb.append('\n')
+            }
+            bmp.recycle()
+        }
+        sb.append("JJ 通过 $passed/${JJ_CASES.size}\n")
     }
 
     private fun runAll(): String {
@@ -194,6 +318,8 @@ class RegressionActivity : Activity() {
             bmp.recycle()
         }
         sb.append("\n通过 $passed/${CASES.size}\n")
+
+        appendJjSection(sb)
 
         // 定标精修回归：把开局页定标故意偏 (12,8)px，看能否收敛回真值
         val refineShot = try {

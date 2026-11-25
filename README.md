@@ -56,35 +56,67 @@ MLP 在半对齐网格上过度自信。
 
 | 游戏 | 包名 | 模板目录 | 状态 |
 |---|---|---|---|
-| 天天象棋 | `com.tencent.tmgp.chess` | `assets/templates` | 已内置 175 张样本 |
-| JJ 象棋 | `cn.jj.chess` | `assets/templates_jj` | **待切模板** |
+| 天天象棋 | `com.tencent.tmgp.chess` | `assets/templates` | 已内置 175 张，回归 8/8 |
+| JJ 象棋 | `cn.jj.chess` | `assets/templates_jj` | 93 张，对局页整盘全对 |
 
 两套模板不能混用：字形、描边、棋子底色、立体感完全不同，硬套只会读出
-一盘错子。所以切到某个游戏但它的模板还没就位时，「识别」按钮会显示
-「缺模板」，点「分」也会明确拒绝而不是给出错误局面。
+一盘错子。切到某个游戏但模板未就位时，「识别」按钮会显示「缺模板」，
+点「分」也会明确拒绝而不是给出错误局面。
 
-### JJ 象棋：从实机截图切模板
+### JJ 象棋的实测结果
 
-JJ 象棋的 APK（Unity 2022.3）里棋子是图集纹理 + 3D prefab，不是渲染好的单颗
-棋子图；直接导出的美术资源与屏幕上的实际样子（缩放、描边、叠字）对不上。
-所以和天天象棋一样，**从实机截图切模板**：
+用 4 张实机截图逐格对拍（`识别自测` 页会跑同样的用例）：
+
+| 截图 | 场景 | 结果 |
+|---|---|---|
+| `2.jpg` | 满盘对局（红在下） | **32/32 整盘一致** |
+| `1.jpg` | 满盘对局（黑方视角） | **32/32 整盘一致** |
+| `3.jpg` | 中局 | 30 个棋子全部正确（1 个空格误报） |
+| `4.jpg` | 「第 1 关」关卡页 | 失配（见下） |
+
+合计逐格准确率 90.4%。
+
+**JJ 与天天象棋的三处关键差异**（都已按来源区分处理，见 `GameSource`）：
+
+1. **判空阈值**：JJ 是青灰石纹底，空格暗像素占比 0.02–0.16；天天象棋的木色
+   浅底只有 0.00–0.03。沿用 0.08 会把大片空格当成棋子（实测满盘读出 50 个）。
+   JJ 取 0.17（有子最小 0.26、空格最大 0.156，零错分）。
+2. **取样半径**：NCC 对尺度极敏感。同一颗棋子在 r=0.34/0.38 时模板相似度
+   0.70–0.76，换到 0.30/0.42 立刻掉到 0.33–0.41。所以取样半径必须等于
+   切模板时的半径——JJ 是 0.36，天天象棋是 0.34。
+3. **兵种分类 MLP 关闭**：现有模型是用天天象棋截图训练的，对 JJ 的繁体字形
+   （俥/傌/砲/帥/將）不适应，实测会把「兵」拉成「车」「相」，反而拖低准确率。
+   JJ 走纯模板 NCC + 笔画 OCR，满盘 32 子可以全对。将来用 JJ 截图重训模型后
+   把 `GameSource.JJ_CHESS.usePieceNet` 改成 true 即可。
+
+### 已知限制：关卡页棋子更小
+
+JJ 的「第 N 关」关卡页把棋子渲染得比对局页小（格宽 110px vs 117px，
+且盘子占格比例更低）。模板是按对局页切的，套到关卡页会整盘失配。
+对局页（主场景）不受影响。若要在关卡页使用，需要单独切一套小尺寸模板
+并用 `--dir templates_jj_small` 另存。
+
+### JJ 象棋：重新切模板
+
+JJ 的 APK 是 Unity 2022.3 包，棋子是图集纹理 + 3D prefab
+（`chinachess_atlas_piece*.bundle`），不是渲染好的单颗棋子图；直接导出的
+美术资源与屏幕上的实际样子（缩放、描边、叠字）对不上。所以沿用「从实机
+截图切」的做法：
 
 ```powershell
-# 1) 在 JJ 象棋里截一张开局/对局画面，存成 jj-opening.png
-# 2) 先核对定标（打印每格像素，确认网格对齐）
-pwsh -c "python tools\make_templates.py --shot jj-opening.png --corners 67,330,831,1190 --grid"
+# 1) 截一张 JJ 对局页（满盘最好），先核对定标
+python tools\make_templates.py --shot jj-opening.jpg --corners 70,665,1007,1685 --grid --dir templates_jj
 
-# 3) 切模板并写入 assets/templates_jj
-python tools\make_templates.py --shot jj-opening.png --corners 67,330,831,1190 `
-    --label "0,0=br;1,0=bh;2,0=be;3,0=ba;4,0=bk;5,0=ba;6,0=be;7,0=bh;8,0=br;..." `
-    --build --dir templates_jj
+# 2) 切模板（--label 与 --corners 见回归自测页里的用例）
+python tools\make_templates.py --shot jj-opening.jpg --corners 70,665,1007,1685 `
+    --label "0,0=br;1,0=bh;..." --build --dir templates_jj
 ```
 
-`--dir` 相对于 `安卓端/app/src/main/assets/`。需要覆盖多个页面（残局/对局/
-不同皮肤）时用 `--append` 追加样本，编号会自动接在已有样本之后。
+`--dir` 相对于 `安卓端/app/src/main/assets/`。多页面/多皮肤用 `--append` 追加，
+编号自动接在已有样本之后。
 
-> 标注格式与天天象棋完全一致：`x,y=棋子码`，棋子码见 `Pieces.code()`
-> （`rk/rr/rc/rh/re/ra/rp` 红方，`bk/br/bc/bh/be/ba/bp` 黑方）。
+> 标注格式与天天象棋一致：`x,y=棋子码`（`rk/rr/rc/rh/re/ra/rp` 红方，
+> `bk/br/bc/bh/be/ba/bp` 黑方）。
 
 ## 前置
 
