@@ -104,6 +104,24 @@ class OverlayService : Service() {
     private var lastInfoUiMs = 0L
     private var chipGapPx = 0
 
+    /** 悬浮层的屏幕宽度（显示时记录，拖拽时用来判断圆片放左边还是右边）。 */
+    private var screenWidthPx = 0
+
+    /** 「分」按钮旁边留给轮走圆片的位置：优先贴左侧，贴边时翻到右侧。 */
+    private fun chipLeftFor(trigger: WindowManager.LayoutParams): Int {
+        val size = chipSizePx()
+        val left = trigger.x - chipGapPx - size
+        if (left >= 0) return left
+        val right = trigger.x + trigger.width + chipGapPx
+        return right.coerceAtMost((screenWidthPx - size).coerceAtLeast(0))
+    }
+
+    /** 圆片与「分」按钮垂直居中对齐。 */
+    private fun chipTopFor(trigger: WindowManager.LayoutParams): Int =
+        trigger.y + (trigger.height - chipSizePx()) / 2
+
+    private fun chipSizePx(): Int = (44 * resources.displayMetrics.density).toInt()
+
     /** 帧差比较复用的像素缓冲（只在分析 worker 线程上用）。 */
     private var diffPixelsA = IntArray(0)
     private var diffPixelsB = IntArray(0)
@@ -163,6 +181,7 @@ class OverlayService : Service() {
         val density = resources.displayMetrics.density
         // 与抓屏用同一套真实尺寸，保证网格和画面严格对齐
         val (screenWidth, screenHeight) = ScreenCaptureService.realDisplaySize(this)
+        screenWidthPx = screenWidth
 
         val hint = HintView(this).apply {
             showCellLabels = settings.showCellLabels
@@ -226,8 +245,9 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = tp.x + (size - chipSize) / 2
-            y = tp.y + size + chipGapPx
+            // 与「分」并排：圆片贴在左侧、垂直居中，两者随时一起移动。
+            x = chipLeftFor(tp)
+            y = chipTopFor(tp)
         }
         manager.addView(chip, cp)
 
@@ -1045,8 +1065,8 @@ class OverlayService : Service() {
                         params.y = startY + dy.toInt()
                         runCatching { manager.updateViewLayout(view, params) }
                         sideChipParams?.let { cp ->
-                            cp.x = params.x + (params.width - cp.width) / 2
-                            cp.y = params.y + params.height + chipGapPx
+                            cp.x = chipLeftFor(params)
+                            cp.y = chipTopFor(params)
                             runCatching { sideChip?.let { manager.updateViewLayout(it, cp) } }
                         }
                     }

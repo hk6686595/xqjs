@@ -37,7 +37,7 @@ class HintView(context: Context) : View(context) {
     var scoreText: String = ""
     var notice: String? = null
 
-    /** 左上角信息卡：第一行评分，其余为着法/深度/视角。 */
+    /** 右上角信息卡：第一行评分，其余为着法/深度/视角。 */
     var infoLines: List<String> = emptyList()
     var sideText: String = ""
 
@@ -169,7 +169,7 @@ class HintView(context: Context) : View(context) {
         invalidate()
     }
 
-    /** 搜索过程中只更新左上角信息卡，不动棋盘上的箭头。 */
+    /** 搜索过程中只更新右上角信息卡，不动棋盘上的箭头。 */
     fun setInfo(lines: List<String>, sideText: String = "") {
         this.infoLines = lines
         this.sideText = sideText
@@ -404,8 +404,9 @@ class HintView(context: Context) : View(context) {
 
         val pad = max(8f * density, cell * 0.16f)
         val gap = 3f * density
-        val left = cell * 0.22f
+        // 信息卡放右上角：左上是玩家的头像/昵称，常驻结果卡会把它们挡住。
         val top = cell * 0.22f
+        val rightMargin = cell * 0.22f
 
         var maxWidth = 0f
         for ((index, line) in lines.withIndex()) {
@@ -428,7 +429,10 @@ class HintView(context: Context) : View(context) {
             height += detailPaint.textSize
         }
 
-        val rect = RectF(left, top, left + maxWidth + pad * 2, top + height)
+        val boxWidth = maxWidth + pad * 2
+        val right = (width - rightMargin).coerceAtLeast(boxWidth)
+        val left = right - boxWidth
+        val rect = RectF(left, top, right, top + height)
         canvas.drawRoundRect(rect, pad, pad, pillPaint)
 
         var baseline = top + pad
