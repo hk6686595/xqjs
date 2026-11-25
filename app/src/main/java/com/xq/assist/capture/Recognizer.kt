@@ -34,11 +34,14 @@ object Recognizer {
     private const val ILLEGAL_DROP_CONF = 0.80f
 
     /**
-     * 颜色判定的信任门槛。8 张实机截图统计：红棋 |redness| 最小 0.424，
-     * 黑棋最大 -0.144。旧值 0.18 会把黑士/黑车（-0.14..-0.17）判成
-     * 「颜色不明确」，NN 返回的兵种默认是红色，整盘就会翻不过来。
+     * 颜色判定的兜底门槛（正常路径走整盘自适应 [sideSplit]，这里只在
+     * 分界不可信时用）。
+     *
+     * 从 0.12 降到 0.05：实测真实对局页黑棋的 redness 最低只有 -0.11，
+     * 而红棋最小 +0.359，两者之间没有重叠。0.12 会把对局页的黑士判成
+     * 「颜色不明确」，兵种就默认成红方；0.05 仍远高于噪声，却不再误伤。
      */
-    private const val SIDE_COLOR_MIN = 0.12f
+    private const val SIDE_COLOR_MIN = 0.05f
 
     // ---------------------------------------------------------------- 融合参数
 
@@ -71,6 +74,17 @@ object Recognizer {
     private const val FLIP_MIN_SUPPORT = 5
     private const val FLIP_MARGIN = 3
     private const val FLIP_MARGIN_FRAC = 0.25f
+
+    /**
+     * 整盘红黑自适应分界的约束。
+     *
+     * 两个簇必须离得够远、且两侧都占到一定比例，才承认这是真的红黑分界；
+     * 否则回退到固定的 [SIDE_COLOR_MIN] 阈值。这样单方残局（只有红子）、
+     * 或整盘字色高度一致时不会瞎猜。
+     */
+    private const val SPLIT_MIN_GAP = 0.25f
+    private const val SPLIT_MIN_RATIO = 0.15f
+    private const val SPLIT_MIN_SAMPLES = 4
 
     /**
      * 象/马结构仲裁时只改低于此置信度的棋子。
@@ -131,6 +145,7 @@ object Recognizer {
                 var conf = 0f
                 var second = Pieces.EMPTY
                 var alignmentConf = 0f
+                var sampleWarm = 0f
                 if (templates.pieceCount > 0) {
                     // NCC 与 OCR 各只算一次：这里算出的完整得分图同时供
                     // bestMatch、概率融合和对齐置信度使用。
@@ -139,8 +154,8 @@ object Recognizer {
                         patch, allowWeak = true, pieceScores = nccPieces,
                     )
                     val (glyph, ocrTypes) = templates.glyphOcr.readWithScores(patch)
-                    val redness = redness(sample)
-                    val hasSide = abs(redness) >= SIDE_COLOR_MIN
+                    val warmth = redness(sample)
+                    val hasSide = abs(warmth) >= SIDE_COLOR_MIN
 
                     // 定标对齐置信度始终走 NCC + 笔画 OCR，不受 NN 影响。
                     // NN 在偏 5px 的网格上仍可能给高 softmax，不能拿来判对齐。
@@ -159,20 +174,37 @@ object Recognizer {
                     piece = merged.piece
                     conf = merged.confidence
                     second = merged.second
-
-                    if (piece != Pieces.EMPTY && hasSide) {
-                        piece = applySide(piece, redness)
-                        // 融合返回的是兵种 1..7，次优也要按字色定阵营；
-                        // 纯模板路径的 second 已是完整棋子码，保持原样。
-                        if (fused != null && second != Pieces.EMPTY) {
-                            second = applySide(second, redness)
-                        }
-                    }
+                    sampleWarm = warmth
                 }
 
-                cells.add(CellGuess(x, y, piece, conf, second, alignmentConf))
+                cells.add(CellGuess(x, y, piece, conf, second, alignmentConf, sampleWarm))
                 if (piece != Pieces.EMPTY) board.set(x, y, piece)
             }
+        }
+
+        // 第二遍：按这一盘自己的字色分布定红黑（见 [sideSplit]）。
+        // 融合路径给出的是兵种 1..7、纯模板路径是完整棋子码，这里统一按
+        // 「兵种 + 阵营」重建，避免两条路径互相污染。
+        val split = sideSplit(cells)
+        for (cell in cells) {
+            if (cell.piece == Pieces.EMPTY) continue
+            val wantRed = if (split != null) {
+                cell.warm > split
+            } else {
+                // 分界不可信（单方残局/字色过于一致）：退回逐格固定阈值；
+                // 仍不明确时保留原样，绝不能让兵种停在 1..7（= 全红方）。
+                if (abs(cell.warm) < SIDE_COLOR_MIN) continue
+                cell.warm > 0
+            }
+            val kind = Pieces.typeOf(cell.piece)
+            val side = if (wantRed) Pieces.RED else Pieces.BLACK
+            cell.piece = Pieces.pieceOf(side, kind)
+            if (cell.runnerUp != Pieces.EMPTY) {
+                cell.runnerUp = Pieces.pieceOf(side, Pieces.typeOf(cell.runnerUp))
+            }
+        }
+        for (cell in cells) {
+            if (cell.piece != Pieces.EMPTY) board.set(cell.x, cell.y, cell.piece)
         }
 
         var resultBoard = board
@@ -189,6 +221,7 @@ object Recognizer {
                     it.confidence,
                     it.runnerUp,
                     it.alignmentConfidence,
+                    it.warm,
                 )
             }
         }
@@ -384,6 +417,63 @@ object Recognizer {
         val isRed = Pieces.sideOf(piece) == Pieces.RED
         if (isRed == wantRed) return piece
         return if (wantRed) Pieces.typeOf(piece) else Pieces.typeOf(piece) + 8
+    }
+
+    /**
+     * 按这一盘棋自己的字色分布找红黑分界，返回阈值（大于它算红方）；
+     * 找不到可信分界时返回 null，调用方退回固定阈值。
+     *
+     * **为什么不能用一个全局阈值**：实测同一套代码在不同页面上，黑棋的
+     * redness 差别极大——残局页在 -0.8..-1.0，真实对局页只有 -0.11..-0.52
+     * （对局页棋子是立体木纹风格，字色更暖）。固定阈值 0.12 会把对局页的
+     * 黑士（-0.112）判成「颜色不明确」，兵种默认按红色处理，于是整盘出现
+     * 「兵种对、阵营反」的错误——实测这类错误占了全部错误的绝大多数。
+     *
+     * 用一维二分聚类（k=2）在整盘的 redness 上找分界：红黑两种字色天然分成
+     * 两簇，取两簇质心的中点。三道保险避免在不可靠的分布上瞎猜：样本太少、
+     * 两簇太近、或某一侧占比过低时，一律返回 null 走固定阈值。
+     */
+    private fun sideSplit(cells: List<CellGuess>): Float? {
+        val values = ArrayList<Float>(cells.size)
+        for (cell in cells) {
+            if (cell.piece != Pieces.EMPTY) values.add(cell.warm)
+        }
+        if (values.size < SPLIT_MIN_SAMPLES) return null
+
+        var centerLo = values.min()
+        var centerHi = values.max()
+        if (centerHi - centerLo < SPLIT_MIN_GAP) return null
+
+        var countLo = 0
+        var countHi = 0
+        for (round in 0 until 32) {
+            val mid = (centerLo + centerHi) / 2f
+            var sumLo = 0f
+            var sumHi = 0f
+            countLo = 0
+            countHi = 0
+            for (v in values) {
+                if (v <= mid) {
+                    sumLo += v
+                    countLo++
+                } else {
+                    sumHi += v
+                    countHi++
+                }
+            }
+            if (countLo == 0 || countHi == 0) return null
+            val nextLo = sumLo / countLo
+            val nextHi = sumHi / countHi
+            val converged = abs(nextLo - centerLo) < 1e-6f &&
+                abs(nextHi - centerHi) < 1e-6f
+            centerLo = nextLo
+            centerHi = nextHi
+            if (converged) break
+        }
+
+        if (centerHi - centerLo < SPLIT_MIN_GAP) return null
+        if (min(countLo, countHi).toFloat() / values.size < SPLIT_MIN_RATIO) return null
+        return (centerLo + centerHi) / 2f
     }
 
     private data class Merged(val piece: Int, val confidence: Float, val second: Int)

@@ -17,6 +17,13 @@ data class CellGuess(
      * 网格是否像素级对齐；精修/定标择优必须用这个字段。
      */
     var alignmentConfidence: Float = 0f,
+    /**
+     * 字色红度：取取样框最暗 30% 像素（文字笔画）的 R−B，>0 偏红、<0 偏黑。
+     *
+     * 由 Recognizer.sideSplit 结合整盘分布使用——不同皮肤下黑棋的暖度
+     * 差别很大，用单一全局阈值会翻错阵营。
+     */
+    var warm: Float = 0f,
 ) {
     val code: String get() = Pieces.code(piece) ?: ".."
 }
