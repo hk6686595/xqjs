@@ -1,0 +1,433 @@
+package com.xq.assist.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import com.xq.assist.core.Board
+import com.xq.assist.core.Fen
+import com.xq.assist.core.Iccs
+import com.xq.assist.core.Notation
+import com.xq.assist.engine.AnalysisSettings
+import com.xq.assist.engine.EngineHolder
+import com.xq.assist.engine.NnueAssets
+import com.xq.assist.engine.SettingsStore
+import com.xq.assist.overlay.OverlayService
+import com.xq.assist.service.ScreenCaptureService
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.abs
+
+/**
+ * 入口页：授权录屏 → 抓一帧 → 保存到应用目录并预览。
+ *
+ * 这是 M1 的验证界面，用来看清「游戏画面能否被 MediaProjection 抓到」
+ * （如果抓到黑屏，说明游戏设置了 FLAG_SECURE，整个方案要重新评估）。
+ */
+class MainActivity : Activity() {
+
+    companion object {
+        private const val REQ_PROJECTION = 1001
+        private const val REQ_NOTIFICATIONS = 1002
+    }
+
+    private lateinit var status: TextView
+    private lateinit var preview: ImageView
+
+    private var settings = AnalysisSettings()
+
+    private lateinit var btnMovetime: Button
+    private lateinit var btnThreads: Button
+    private lateinit var btnHash: Button
+    private lateinit var btnPlayerSide: Button
+    private lateinit var btnForcedSide: Button
+    private lateinit var btnDiagnostics: Button
+    private lateinit var btnCellLabels: Button
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        settings = SettingsStore.load(this)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQ_NOTIFICATIONS,
+            )
+        }
+
+        status = TextView(this).apply {
+            text = "先点「开始抓屏」并允许录屏，然后点「抓一帧」"
+            textSize = 15f
+            setTextColor(Color.parseColor("#3A352E"))
+            setPadding(24, 16, 24, 16)
+        }
+
+        val btnStart = Button(this).apply {
+            text = "开始抓屏"
+            setOnClickListener { requestProjection() }
+        }
+        val btnGrab = Button(this).apply {
+            text = "抓一帧"
+            setOnClickListener { grabOnce() }
+        }
+        val btnStop = Button(this).apply {
+            text = "停止抓屏"
+            setOnClickListener {
+                startService(
+                    Intent(this@MainActivity, ScreenCaptureService::class.java).apply {
+                        action = ScreenCaptureService.ACTION_STOP
+                    },
+                )
+                if (!OverlayService.isShowing) EngineHolder.close()
+                status.text = "已停止抓屏\n${settingsSummary()}"
+            }
+        }
+        val btnRegression = Button(this).apply {
+            text = "识别自测"
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, RegressionActivity::class.java))
+            }
+        }
+        val btnDownload = Button(this).apply {
+            text = "下载权重"
+            setOnClickListener { downloadNnue() }
+        }
+        val btnEngine = Button(this).apply {
+            text = "引擎自测"
+            setOnClickListener { engineSelfTest() }
+        }
+        val btnSetup = Button(this).apply {
+            text = "定标"
+            setOnClickListener { openSetup() }
+        }
+        val btnOverlay = Button(this).apply {
+            text = "悬浮提示"
+            setOnClickListener { toggleOverlay() }
+        }
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(btnStart)
+            addView(btnGrab)
+            addView(btnStop)
+        }
+        val buttons2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(btnRegression)
+            addView(btnDownload)
+            addView(btnEngine)
+        }
+        val buttons3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(btnSetup)
+            addView(btnOverlay)
+        }
+
+        btnMovetime = Button(this).apply {
+            setOnClickListener {
+                updateSettings { it.copy(movetimeMs = AnalysisSettings.nextMovetime(it.movetimeMs)) }
+            }
+        }
+        btnThreads = Button(this).apply {
+            setOnClickListener {
+                updateSettings { it.copy(threads = AnalysisSettings.nextThreads(it.threads)) }
+            }
+        }
+        btnHash = Button(this).apply {
+            setOnClickListener {
+                updateSettings { it.copy(hashMb = AnalysisSettings.nextHash(it.hashMb)) }
+            }
+        }
+        btnPlayerSide = Button(this).apply {
+            setOnClickListener {
+                updateSettings { it.copy(playerSide = AnalysisSettings.cycleSide(it.playerSide)) }
+            }
+        }
+        btnForcedSide = Button(this).apply {
+            setOnClickListener {
+                updateSettings {
+                    it.copy(forcedSideToMove = AnalysisSettings.cycleSide(it.forcedSideToMove))
+                }
+            }
+        }
+        btnDiagnostics = Button(this).apply {
+            setOnClickListener {
+                updateSettings { it.copy(saveDiagnosticFrame = !it.saveDiagnosticFrame) }
+            }
+        }
+        btnCellLabels = Button(this).apply {
+            setOnClickListener {
+                updateSettings { it.copy(showCellLabels = !it.showCellLabels) }
+            }
+        }
+
+        val settingsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(btnMovetime)
+            addView(btnThreads)
+            addView(btnHash)
+        }
+        val settingsRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(btnPlayerSide)
+            addView(btnForcedSide)
+            addView(btnCellLabels)
+            addView(btnDiagnostics)
+        }
+
+        preview = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.parseColor("#2B2926"))
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F3EADB"))
+            addView(status)
+            addView(buttons)
+            addView(buttons2)
+            addView(buttons3)
+            addView(settingsRow)
+            addView(settingsRow2)
+            addView(
+                preview,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+                ),
+            )
+        }
+        setContentView(root)
+        renderSettings()
+    }
+
+    private fun updateSettings(transform: (AnalysisSettings) -> AnalysisSettings) {
+        // 以磁盘上的最新值为基准，避免覆盖悬浮层圆片刚改过的其他设置。
+        settings = transform(SettingsStore.load(this))
+        SettingsStore.save(this, settings)
+        renderSettings()
+        status.text = settingsSummary()
+        // 悬浮层开着时让「标注/轮走方」立即生效，不用等下一次分析。
+        if (OverlayService.instance != null) {
+            startService(
+                Intent(this, OverlayService::class.java).apply {
+                    action = OverlayService.ACTION_REFRESH_SETTINGS
+                },
+            )
+        }
+    }
+
+    private fun renderSettings() {
+        btnMovetime.text = AnalysisSettings.movetimeLabel(settings.movetimeMs)
+        btnThreads.text = AnalysisSettings.threadsLabel(settings.threads)
+        btnHash.text = AnalysisSettings.hashLabel(settings.hashMb)
+        btnPlayerSide.text = "我执 ${AnalysisSettings.sideLabel(settings.playerSide)}"
+        btnForcedSide.text = "轮走 ${AnalysisSettings.sideLabel(settings.forcedSideToMove)}"
+        btnCellLabels.text = "标注 ${if (settings.showCellLabels) "开" else "关"}"
+        btnDiagnostics.text = "诊断帧 ${if (settings.saveDiagnosticFrame) "开" else "关"}"
+    }
+
+    private fun settingsSummary(): String = buildString {
+        append("思考 ${settings.movetimeMs}ms · ")
+        append(AnalysisSettings.threadsLabel(settings.threads))
+        append(" · Hash ${settings.hashMb}MB\n")
+        append("我执 ${AnalysisSettings.sideLabel(settings.playerSide)} · ")
+        append("轮走 ${AnalysisSettings.sideLabel(settings.forcedSideToMove)}")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 悬浮层圆片也可能改「轮走方」，回来时重新读一遍。
+        settings = SettingsStore.load(this)
+        renderSettings()
+        val svc = ScreenCaptureService.instance
+        if (svc != null) {
+            status.text = "抓屏进行中：${svc.captureWidth}x${svc.captureHeight}\n" +
+                settingsSummary()
+        }
+    }
+
+    private fun requestProjection() {
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJECTION)
+    }
+
+    @Deprecated("用 startActivityForResult 以避开 AndroidX 依赖")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PROJECTION) return
+        if (resultCode != RESULT_OK || data == null) {
+            status.text = "已取消录屏授权"
+            return
+        }
+
+        val intent = Intent(this, ScreenCaptureService::class.java).apply {
+            action = ScreenCaptureService.ACTION_START
+            putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(ScreenCaptureService.EXTRA_DATA, data)
+        }
+        startForegroundService(intent)
+        status.text = "抓屏已启动，正在等待首帧…"
+        preview.postDelayed({ grabOnce() }, 700)
+    }
+
+    override fun onDestroy() {
+        // 悬浮层/抓屏服务仍在运行时不能关闭引擎，否则它们正在做的分析会失败。
+        if (isFinishing &&
+            OverlayService.instance == null &&
+            ScreenCaptureService.instance == null
+        ) {
+            EngineHolder.close()
+        }
+        super.onDestroy()
+    }
+
+    private fun downloadNnue() {
+        status.text = "开始下载权重（约 48MB）…"
+        Thread {
+            try {
+                val file = NnueAssets.download(this) { done, total ->
+                    val mb = done / 1024 / 1024
+                    val totalMb = if (total > 0) "${total / 1024 / 1024}" else "?"
+                    runOnUiThread { status.text = "下载权重 $mb / $totalMb MB" }
+                }
+                runOnUiThread {
+                    status.text = "权重已就绪：${file.absolutePath}\n点「引擎自测」验证"
+                }
+            } catch (t: Throwable) {
+                runOnUiThread { status.text = "下载失败：${t.message}" }
+            }
+        }.start()
+    }
+
+    private fun engineSelfTest() {
+        if (!NnueAssets.isReady(this)) {
+            status.text = "缺少 NNUE 权重，请先点「下载权重」"
+            return
+        }
+        val binary = NnueAssets.engineBinary(this)
+        if (!binary.isFile) {
+            status.text = "安装包里缺少引擎：${binary.absolutePath}"
+            return
+        }
+
+        status.text = "引擎启动中（加载权重约 1–3 秒）…"
+        Thread {
+            try {
+                val engine = EngineHolder.get(this, settings)
+                engine.start()
+                val result = engine.analyse(Fen.INITIAL, settings.movetimeMs)
+
+                val board = Board.initial()
+                val move = result.bestMove?.let { Iccs.parse(it) }
+                val notation = if (move != null) Notation.notate(board, move) else "—"
+                val score = when {
+                    result.mateIn != null -> "杀 ${abs(result.mateIn)} 步"
+                    result.scoreCp != null -> String.format("%+.2f", result.scoreCp / 100.0)
+                    else -> "—"
+                }
+
+                runOnUiThread {
+                    status.text = buildString {
+                        append("引擎：${engine.name}\n")
+                        append("最佳着法：${result.bestMove}（$notation）\n")
+                        append("评分：$score  深度：${result.depth}\n")
+                        append("用时：${String.format("%.0f", result.elapsedMs)} ms")
+                    }
+                }
+            } catch (t: Throwable) {
+                runOnUiThread { status.text = "引擎失败：${t.message}" }
+            }
+        }.start()
+    }
+
+    private fun openSetup() {
+        if (ScreenCaptureService.instance == null) {
+            status.text = "请先「开始抓屏」再定标"
+            return
+        }
+        if (OverlayService.isShowing) {
+            startService(
+                Intent(this, OverlayService::class.java).apply {
+                    action = OverlayService.ACTION_HIDE
+                },
+            )
+        }
+        startActivity(Intent(this, SetupActivity::class.java))
+    }
+
+    private fun toggleOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+            status.text = "请允许「显示在其他应用上层」权限，然后再次点「悬浮提示」"
+            return
+        }
+        val action = if (OverlayService.isShowing) {
+            OverlayService.ACTION_HIDE
+        } else {
+            OverlayService.ACTION_SHOW
+        }
+        startService(Intent(this, OverlayService::class.java).apply { this.action = action })
+        status.text = if (action == OverlayService.ACTION_SHOW) {
+            "悬浮提示已开启：点屏幕右侧圆形「分」按钮分析"
+        } else {
+            "悬浮提示已关闭"
+        }
+    }
+
+    private fun grabOnce() {
+        val svc = ScreenCaptureService.instance
+        if (svc == null) {
+            status.text = "请先「开始抓屏」并允许录屏"
+            return
+        }
+        status.text = "正在抓取画面…"
+        Thread {
+            val bmp: Bitmap? = svc.captureFrame()
+            runOnUiThread {
+                if (bmp == null) {
+                    status.text = "抓帧失败：${svc.lastError ?: "未知原因"}"
+                    return@runOnUiThread
+                }
+                preview.setImageBitmap(bmp)
+
+                val dir = getExternalFilesDir(null) ?: filesDir
+                val file = File(dir, "capture-${System.currentTimeMillis()}.png")
+                try {
+                    FileOutputStream(file).use {
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                    status.text = "已抓取 ${bmp.width}×${bmp.height}\n$file"
+                    Toast.makeText(this, "已保存截图", Toast.LENGTH_SHORT).show()
+                } catch (t: Throwable) {
+                    status.text = "保存失败：${t.message}"
+                }
+            }
+        }.start()
+    }
+}

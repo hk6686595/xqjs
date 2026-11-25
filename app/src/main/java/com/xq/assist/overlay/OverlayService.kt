@@ -1,0 +1,1073 @@
+package com.xq.assist.overlay
+
+import android.app.Service
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.TextView
+import android.widget.Toast
+import com.xq.assist.capture.Calibration
+import com.xq.assist.capture.CalibrationPicker
+import com.xq.assist.capture.CalibrationRefiner
+import com.xq.assist.capture.CalibrationStore
+import com.xq.assist.capture.Recognition
+import com.xq.assist.capture.Recognizer
+import com.xq.assist.capture.TemplateSet
+import com.xq.assist.core.Fen
+import com.xq.assist.core.Iccs
+import com.xq.assist.core.Notation
+import com.xq.assist.core.Pieces
+import com.xq.assist.core.Rules
+import com.xq.assist.engine.AnalysisSettings
+import com.xq.assist.engine.EngineHolder
+import com.xq.assist.engine.NnueAssets
+import com.xq.assist.engine.SettingsStore
+import com.xq.assist.engine.Uci
+import com.xq.assist.service.ScreenCaptureService
+import kotlin.math.abs
+
+/**
+ * 悬浮提示服务：全屏透明层画箭头 + 一个可拖动的「分」按钮触发分析。
+ *
+ * 抓帧前必须先把悬浮层设为不可见，否则箭头会被自己抓进画面污染识别。
+ */
+class OverlayService : Service() {
+
+    companion object {
+        private const val TAG = "XqOverlay"
+        const val ACTION_SHOW = "com.xq.assist.overlay.SHOW"
+        const val ACTION_HIDE = "com.xq.assist.overlay.HIDE"
+        const val ACTION_REFRESH_SETTINGS = "com.xq.assist.overlay.REFRESH_SETTINGS"
+
+        /** 棋盘区域平均亮度差低于该值即认为画面已落定（0–255 尺度）。 */
+        private const val BOARD_STABLE_DIFF = 3.0
+
+        /** 流式 info 刷界面最短间隔。 */
+        private const val INFO_THROTTLE_MS = 120L
+
+        /** 悬浮层自动精修的时间上限（秒）。 */
+        private const val AUTO_REFINE_SECONDS = 8.0
+
+        @Volatile
+        var isShowing = false
+            private set
+
+        @Volatile
+        var instance: OverlayService? = null
+            private set
+    }
+
+    private var wm: WindowManager? = null
+    private var hintView: HintView? = null
+    private var hintParams: WindowManager.LayoutParams? = null
+    private var trigger: TextView? = null
+    private var triggerParams: WindowManager.LayoutParams? = null
+    private var sideChip: TextView? = null
+    private var sideChipParams: WindowManager.LayoutParams? = null
+
+    @Volatile
+    private var templates: TemplateSet? = null
+
+    @Volatile
+    private var settings = AnalysisSettings()
+
+    private val main = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var busy = false
+
+    @Volatile
+    private var cancelRequested = false
+
+    @Volatile
+    private var analysisToken = 0
+
+    /** 当前 worker 的 token；取消只作废 UI 更新，不改变它，保证 finally 能恢复按钮。 */
+    @Volatile
+    private var activeToken = 0
+
+    private var warmUpRunning = false
+
+    @Volatile
+    private var warmUpError: String? = null
+
+    private var lastInfoUiMs = 0L
+    private var chipGapPx = 0
+
+    /** 帧差比较复用的像素缓冲（只在分析 worker 线程上用）。 */
+    private var diffPixelsA = IntArray(0)
+    private var diffPixelsB = IntArray(0)
+
+    /** 微调模式：网格叠在真实游戏画面上，拖动/缩放后保存。 */
+    private var editing = false
+    private var workingCal: Calibration? = null
+    private var editStartCal: Calibration? = null
+
+    /** 最近一次分析实际采用的定标；微调时优先从它开始。 */
+    @Volatile
+    private var lastCalibration: Calibration? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_SHOW -> {
+                instance = this
+                showOverlay()
+            }
+            ACTION_HIDE -> {
+                hideOverlay()
+                stopSelf()
+            }
+            ACTION_REFRESH_SETTINGS -> {
+                // 主界面刚改过标注/轮走方：不重新分析，直接刷新显示。
+                if (hintView == null) {
+                    // 悬浮层已经关掉，别留下一个空服务。
+                    stopSelf()
+                } else {
+                    settings = SettingsStore.load(this)
+                    hintView?.showCellLabels = settings.showCellLabels
+                    hintView?.invalidate()
+                    sideChip?.text = sideChipText(settings.forcedSideToMove)
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        cancelRequested = true
+        analysisToken++
+        hideOverlay()
+        instance = null
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- 窗口
+
+    private fun showOverlay() {
+        if (hintView != null) return
+        settings = SettingsStore.load(this)
+        val manager = getSystemService(WINDOW_SERVICE) as WindowManager
+        wm = manager
+        val density = resources.displayMetrics.density
+        // 与抓屏用同一套真实尺寸，保证网格和画面严格对齐
+        val (screenWidth, screenHeight) = ScreenCaptureService.realDisplaySize(this)
+
+        val hint = HintView(this).apply {
+            showCellLabels = settings.showCellLabels
+        }
+        val hp = WindowManager.LayoutParams(
+            screenWidth,
+            screenHeight,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+        manager.addView(hint, hp)
+
+        val size = (62 * density).toInt()
+        val button = TextView(this).apply {
+            text = "预"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.argb(215, 46, 125, 143))
+            setOnTouchListener(DragTouch())
+        }
+
+        val tp = WindowManager.LayoutParams(
+            size, size,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = screenWidth - size - (10 * density).toInt()
+            y = screenHeight / 2
+        }
+        manager.addView(button, tp)
+
+        chipGapPx = (8 * density).toInt()
+        val chipSize = (44 * density).toInt()
+        val chip = TextView(this).apply {
+            text = sideChipText(settings.forcedSideToMove)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.argb(200, 70, 96, 100))
+            setOnClickListener { cycleForcedSide() }
+        }
+        val cp = WindowManager.LayoutParams(
+            chipSize, chipSize,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = tp.x + (size - chipSize) / 2
+            y = tp.y + size + chipGapPx
+        }
+        manager.addView(chip, cp)
+
+        hintView = hint
+        hintParams = hp
+        trigger = button
+        triggerParams = tp
+        sideChip = chip
+        sideChipParams = cp
+        isShowing = true
+
+        warmUpAsync()
+        toast("悬浮提示已开启：点「分」分析")
+    }
+
+    private fun hideOverlay() {
+        // 关闭悬浮层时尽快停下抓帧/精修/搜索。
+        cancelRequested = true
+        val manager = wm
+        if (manager != null) {
+            hintView?.let { runCatching { manager.removeView(it) } }
+            trigger?.let { runCatching { manager.removeView(it) } }
+            sideChip?.let { runCatching { manager.removeView(it) } }
+        }
+        hintView = null
+        trigger = null
+        hintParams = null
+        triggerParams = null
+        sideChip = null
+        sideChipParams = null
+        isShowing = false
+    }
+
+    private fun reattachAfterCapture(
+        h: HintView?,
+        t: TextView?,
+        c: TextView?,
+        hp: WindowManager.LayoutParams?,
+        tp: WindowManager.LayoutParams?,
+        cp: WindowManager.LayoutParams?,
+    ) {
+        // 分析期间用户可能关闭了悬浮层
+        if (!isShowing || hintView !== h) return
+        val manager = wm ?: return
+        if (h != null && hp != null) runCatching { manager.addView(h, hp) }
+        if (t != null && tp != null) runCatching { manager.addView(t, tp) }
+        if (c != null && cp != null) runCatching { manager.addView(c, cp) }
+    }
+
+    // ---------------------------------------------------------------- 预热
+
+    private fun ensureTemplates(): TemplateSet {
+        templates?.let { return it }
+        synchronized(this) {
+            templates?.let { return it }
+            val loaded = TemplateSet.load(assets)
+            templates = loaded
+            return loaded
+        }
+    }
+
+    private fun warmUpAsync() {
+        if (warmUpRunning) return
+        warmUpRunning = true
+        warmUpError = null
+        Thread {
+            var error: String? = null
+            try {
+                ensureTemplates()
+                if (NnueAssets.isReady(this)) {
+                    EngineHolder.warmUp(this, settings)
+                } else {
+                    error = "缺少 NNUE 权重，请先在主界面「下载权重」"
+                }
+            } catch (t: Throwable) {
+                error = "预热失败：${t.message}"
+            }
+            main.post {
+                warmUpRunning = false
+                warmUpError = error
+                if (!isShowing) return@post
+                if (!editing && !busy) trigger?.text = "分"
+                if (error != null) Log.w(TAG, "warm-up: $error")
+            }
+        }.start()
+    }
+
+    // ---------------------------------------------------------------- 分析
+
+    private fun analyseNow() {
+        if (editing) return
+        if (busy) {
+            if (!cancelRequested) cancelAnalysis() else toast("正在取消…")
+            return
+        }
+
+        val capture = ScreenCaptureService.instance
+        if (capture == null) {
+            Log.w(TAG, "no capture service")
+            toast("请先在主界面「开始抓屏」")
+            return
+        }
+        settings = SettingsStore.load(this)
+        val candidates = CalibrationStore(this)
+            .candidatesFor(capture.captureWidth, capture.captureHeight)
+        if (candidates.isEmpty()) {
+            Log.w(TAG, "no calibration for ${capture.captureWidth}x${capture.captureHeight}")
+            toast("请先在主界面「定标」")
+            return
+        }
+        if (!NnueAssets.isReady(this)) {
+            toast(warmUpError ?: "请先在主界面「下载权重」")
+            return
+        }
+
+        busy = true
+        cancelRequested = false
+        val token = ++analysisToken
+        activeToken = token
+        lastInfoUiMs = 0L
+        // 新一轮分析先清掉上一轮的标注，避免旧结果挂在新画面上。
+        hintView?.showCellLabels = settings.showCellLabels
+        hintView?.setCells(emptyList())
+        trigger?.text = "…"
+        toast("分析中…（再点可取消）")
+
+        // 必须在主线程摘窗口；随后在后台等一帧再抓图
+        val hp = hintParams
+        val tp = triggerParams
+        val cp = sideChipParams
+        val removedHint = hintView
+        val removedTrigger = trigger
+        val removedChip = sideChip
+        val manager = wm
+        if (manager != null) {
+            if (removedHint != null) runCatching { manager.removeView(removedHint) }
+            if (removedTrigger != null) runCatching { manager.removeView(removedTrigger) }
+            if (removedChip != null) runCatching { manager.removeView(removedChip) }
+        }
+
+        Thread {
+            var bitmap: Bitmap? = null
+            try {
+                Log.i(TAG, "worker start")
+                // 等窗口真正从合成里消失
+                Thread.sleep(140)
+                bitmap = capture.captureFrame() ?: run {
+                    main.post {
+                        reattachAfterCapture(
+                            removedHint, removedTrigger, removedChip, hp, tp, cp,
+                        )
+                    }
+                    toast("抓帧失败：${capture.lastError ?: "未知"}")
+                    return@Thread
+                }
+
+                // 走子/吃子动画（墨迹、残影）会被当成棋子，必须在稳定画面上识别：
+                // 隔 180ms 连抓，棋盘区域差异够小才算落定，最多等约 1 秒。
+                var stable = false
+                var attempts = 0
+                while (attempts < 6 && !cancelRequested) {
+                    Thread.sleep(180)
+                    val next = capture.captureFrame() ?: break
+                    val current = bitmap ?: break
+                    val diff = boardDiff(current, next, candidates.first())
+                    current.recycle()
+                    bitmap = next
+                    attempts++
+                    if (diff < BOARD_STABLE_DIFF) {
+                        stable = true
+                        break
+                    }
+                }
+                main.post {
+                    reattachAfterCapture(
+                        removedHint, removedTrigger, removedChip, hp, tp, cp,
+                    )
+                }
+                Log.i(
+                    TAG,
+                    "captured ${bitmap.width}x${bitmap.height} " +
+                        "stable=$stable attempts=$attempts",
+                )
+                if (cancelRequested || token != analysisToken) return@Thread
+                if (!stable) {
+                    toast("画面还在动（走子/吃子动画），等棋子落定再点分析")
+                    return@Thread
+                }
+
+                val frame = bitmap ?: return@Thread
+                val tpl = ensureTemplates()
+                main.post {
+                    if (token == analysisToken) {
+                        hintView?.update(
+                            candidates.first(), false, null, emptyList(), "",
+                            "识别中…",
+                        )
+                    }
+                }
+
+                // 逐份已保存定标识别打分，选最清晰的一份。
+                val evaluated = CalibrationPicker.evaluate(
+                    frame,
+                    candidates,
+                    tpl,
+                    settings.playerSide,
+                    settings.forcedSideToMove,
+                )
+                var chosen = CalibrationPicker.best(evaluated)
+                var usedCalibration = chosen?.calibration ?: candidates.first()
+                var recognition: Recognition? = chosen?.recognition
+
+                // 画面有遮罩/变暗时精修也救不回来，直接拒绝，别浪费 8 秒。
+                val earlyScene = chosen?.recognition?.issues?.firstOrNull {
+                    it.contains("偏暗") || it.contains("遮挡")
+                }
+                if (earlyScene != null) {
+                    main.post {
+                        if (token == analysisToken) {
+                            hintView?.update(
+                                usedCalibration, chosen.recognition.flipped,
+                                null, emptyList(), "",
+                                "识别不可靠：$earlyScene",
+                            )
+                        }
+                    }
+                    return@Thread
+                }
+
+                if (chosen == null || !chosen.aligned) {
+                    main.post {
+                        if (token == analysisToken) {
+                            hintView?.update(
+                                usedCalibration, recognition?.flipped ?: false,
+                                null, emptyList(), "",
+                                "识别不可靠，正在自动校正网格…",
+                            )
+                        }
+                    }
+                    val seedCal = chosen?.calibration ?: usedCalibration
+                    val refined = try {
+                        CalibrationRefiner.refine(
+                            image = frame,
+                            start = seedCal,
+                            templates = tpl,
+                            maxSeconds = AUTO_REFINE_SECONDS,
+                            shouldCancel = {
+                                cancelRequested || token != analysisToken || !isShowing
+                            },
+                        )
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "auto refine failed", t)
+                        null
+                    }
+                    if (refined != null && refined.reason == null) {
+                        usedCalibration = refined.calibration
+                        CalibrationStore(this).save(usedCalibration)
+                        recognition = Recognizer.recognize(
+                            frame,
+                            usedCalibration,
+                            tpl,
+                            settings.playerSide,
+                            settings.forcedSideToMove,
+                        )
+                        Log.i(
+                            TAG,
+                            "refined ok pieces=${recognition.occupied().size} " +
+                                "issues=${recognition.issues}",
+                        )
+                    } else if (chosen == null || !chosen.usable) {
+                        val reason = refined?.reason ?: "网格未对齐"
+                        main.post {
+                            if (token == analysisToken) {
+                                hintView?.update(
+                                    usedCalibration, false, null, emptyList(), "",
+                                    "识别不可靠：$reason；请重新定标或调整网格",
+                                )
+                            }
+                        }
+                        return@Thread
+                    }
+                }
+
+                val result = recognition ?: return@Thread
+                if (cancelRequested || token != analysisToken) return@Thread
+                lastCalibration = usedCalibration
+
+                dumpDiagnostics(frame, usedCalibration, result, settings)
+                val sideGuess = Recognizer.inferSideToMove(
+                    result.board,
+                    result.flipped,
+                    settings.playerSide,
+                    settings.forcedSideToMove,
+                )
+
+                // 先立刻把识别结论画出来：即使后面引擎失败，用户也能看到状态
+                val earlyNotice = when {
+                    result.issues.isNotEmpty() -> result.issues.first()
+                    else -> "识别出 ${result.occupied().size} 个棋子"
+                }
+                main.post {
+                    if (token == analysisToken) {
+                        hintView?.update(
+                            usedCalibration, result.flipped, null, emptyList(), "",
+                            earlyNotice,
+                        )
+                        // 识别一出来就显示逐格「棋名 + 置信度」，方便核对。
+                        hintView?.setCells(result.cells)
+                    }
+                }
+
+                // 网格未对齐/丢子/低置信时不要出箭头：这类结果往往「看起来
+                // 合法」，但局部棋子已经错位，照着走比不提示更危险。
+                val gridIssue = result.issues.firstOrNull {
+                    it.contains("网格可能没对齐") ||
+                        it.contains("已忽略") ||
+                        it.contains("置信度过低") ||
+                        it.contains("多余")
+                }
+                if (gridIssue != null) {
+                    main.post {
+                        if (token == analysisToken) {
+                            hintView?.update(
+                                usedCalibration, result.flipped, null, emptyList(), "",
+                                "识别不可靠：$gridIssue",
+                            )
+                        }
+                    }
+                    return@Thread
+                }
+
+                // 画面被弹窗压暗时颜色会整体失真（红棋容易被读成黑棋），
+                // 这种「错得很有结构」的结果比识别失败更危险，直接拒绝分析。
+                val sceneIssue = result.issues.firstOrNull {
+                    it.contains("偏暗") || it.contains("遮挡")
+                }
+                if (sceneIssue != null) {
+                    main.post {
+                        if (token == analysisToken) {
+                            hintView?.update(
+                                usedCalibration, result.flipped, null, emptyList(), "",
+                                "识别不可靠：$sceneIssue",
+                            )
+                        }
+                    }
+                    return@Thread
+                }
+
+                // 先确认局面可开局；不能开局说明是识别问题，绝不能当成「死局」
+                val playableReason = Fen.playableReason(result.board)
+                if (playableReason != null) {
+                    main.post {
+                        if (token == analysisToken) {
+                            hintView?.update(
+                                usedCalibration, result.flipped, null, emptyList(), "",
+                                "识别不可靠：$playableReason",
+                            )
+                        }
+                    }
+                    return@Thread
+                }
+                if (!Rules.hasLegalMoves(result.board, sideGuess.side)) {
+                    val who = if (sideGuess.side == Pieces.RED) "红" else "黑"
+                    main.post {
+                        if (token == analysisToken) {
+                            hintView?.update(
+                                usedCalibration, result.flipped, null, emptyList(), "",
+                                "${who}方无合法着法（死局）",
+                            )
+                        }
+                    }
+                    return@Thread
+                }
+
+                val fenText = Fen.serialize(result.board, sideGuess.side)
+                val perspective = playerSide(result)
+                main.post {
+                    if (token == analysisToken) {
+                        hintView?.update(
+                            usedCalibration, result.flipped, null, emptyList(), "", null,
+                        )
+                        hintView?.setInfo(
+                            listOf("思考中…", "引擎准备中…"),
+                            sideSummary(result, sideGuess.side, perspective),
+                        )
+                    }
+                }
+                val engine = EngineHolder.get(this, settings)
+                val onInfo: (Uci.Info) -> Unit = { info ->
+                    postSearchInfo(token, result, sideGuess.side, perspective, info)
+                }
+
+                val engineResult = try {
+                    engine.analyse(fenText, settings.movetimeMs, onInfo)
+                } catch (t: Throwable) {
+                    if (cancelRequested || token != analysisToken) return@Thread
+                    Log.w(TAG, "engine failed, restart once", t)
+                    val fresh = EngineHolder.restart(this, settings)
+                    fresh.analyse(fenText, settings.movetimeMs, onInfo)
+                }
+                if (cancelRequested || token != analysisToken) return@Thread
+
+                var move = engineResult.bestMove?.let { Iccs.parse(it) }
+                var illegalBest = false
+                if (move != null && !Rules.isLegalMove(result.board, move, sideGuess.side)) {
+                    Log.w(TAG, "engine bestmove illegal: ${engineResult.bestMove}")
+                    move = null
+                    illegalBest = true
+                }
+                val pv = if (move == null) {
+                    emptyList()
+                } else {
+                    engineResult.pv?.split(" ")?.mapNotNull { Iccs.parse(it) }
+                        ?: emptyList()
+                }
+                val scoreText = scoreText(
+                    engineResult.scoreCp,
+                    engineResult.mateIn,
+                    sideGuess.side,
+                    perspective,
+                )
+                val notation = move?.let { Notation.notate(result.board, it) }
+                val notice = when {
+                    illegalBest -> "引擎着法不在合法着法内，已忽略"
+                    result.issues.isNotEmpty() -> result.issues.first()
+                    notation == null -> "引擎未给出着法"
+                    else -> null
+                }
+                val sideText = sideSummary(result, sideGuess.side, perspective)
+                val infoLines = ArrayList<String>(4).apply {
+                    add(if (scoreText.isEmpty()) "—" else scoreText)
+                    add(notation ?: if (illegalBest) "着法非法" else "未给出着法")
+                    add(
+                        buildString {
+                            engineResult.depth?.let { append("深度 $it") }
+                            engineResult.nodes?.let {
+                                if (isNotEmpty()) append(" · ")
+                                append("节点 ${formatNodes(it)}")
+                            }
+                            if (isNotEmpty()) append(" · ")
+                            append("${engineResult.elapsedMs.toInt()}ms")
+                        },
+                    )
+                    add(sideText)
+                }
+
+                main.post {
+                    if (token == analysisToken) {
+                        hintView?.update(
+                            usedCalibration,
+                            result.flipped,
+                            move,
+                            pv.drop(1),
+                            scoreText,
+                            notice,
+                            infoLines,
+                            sideText,
+                        )
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "analyse failed", t)
+                if (!cancelRequested) toast("分析失败：${t.message}")
+                main.post {
+                    reattachAfterCapture(
+                        removedHint, removedTrigger, removedChip, hp, tp, cp,
+                    )
+                }
+            } finally {
+                bitmap?.recycle()
+                busy = false
+                cancelRequested = false
+                // 取消时 analysisToken 已自增，但 activeToken 仍是本次 worker；
+                // 只有「本次 worker 仍是最后一次」时才恢复按钮，避免覆盖新分析。
+                if (activeToken == token) {
+                    activeToken = 0
+                    main.post {
+                        if (!editing) trigger?.text = "分"
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun cancelAnalysis() {
+        cancelRequested = true
+        analysisToken++
+        runCatching { EngineHolder.get(this, SettingsStore.load(this)).stop() }
+        toast("已取消分析")
+    }
+
+    private fun playerSide(recognition: Recognition): Int = when (settings.playerSide) {
+        Pieces.RED, Pieces.BLACK -> settings.playerSide
+        else -> if (recognition.flipped) Pieces.BLACK else Pieces.RED
+    }
+
+    /** 评分统一成「玩家方视角」：正分=对玩家有利。 */
+    private fun scoreText(
+        scoreCp: Int?,
+        mateIn: Int?,
+        sideToMove: Int,
+        perspective: Int,
+    ): String {
+        val sign = if (sideToMove == perspective) 1 else -1
+        if (mateIn != null) {
+            val n = abs(mateIn)
+            return if (mateIn * sign > 0) "胜 $n 步杀" else "负 $n 步杀"
+        }
+        if (scoreCp != null) return String.format("%+.2f", sign * scoreCp / 100.0)
+        return ""
+    }
+
+    private fun sideSummary(
+        recognition: Recognition,
+        sideToMove: Int,
+        perspective: Int,
+    ): String {
+        val view = if (recognition.flipped) "黑方视角" else "红方视角"
+        val turn = if (sideToMove == perspective) "轮到你走" else "轮对方走"
+        val basis = when {
+            settings.forcedSideToMove != AnalysisSettings.SIDE_AUTO -> "手动轮走"
+            recognition.sideReason.contains("被将军") -> "被将军"
+            recognition.sideReason.contains("不一致") -> "设置优先"
+            else -> "截图方向"
+        }
+        return "$view · $turn（$basis）"
+    }
+
+    private fun postSearchInfo(
+        token: Int,
+        recognition: Recognition,
+        sideToMove: Int,
+        perspective: Int,
+        info: Uci.Info,
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastInfoUiMs < INFO_THROTTLE_MS) return
+        lastInfoUiMs = now
+
+        val score = scoreText(info.scoreCp, info.mateIn, sideToMove, perspective)
+        val firstPv = info.pv?.split(" ")?.firstOrNull()?.let { Iccs.parse(it) }
+        val pvText = firstPv?.let { Notation.notate(recognition.board, it) } ?: ""
+        val sideText = sideSummary(recognition, sideToMove, perspective)
+        val lines = ArrayList<String>(3).apply {
+            add("思考中…")
+            add(
+                buildString {
+                    info.depth?.let { append("深度 $it") }
+                    if (score.isNotEmpty()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(score)
+                    }
+                },
+            )
+            if (pvText.isNotEmpty()) add("当前 $pvText")
+        }
+        main.post {
+            if (token != analysisToken || !busy) return@post
+            hintView?.setInfo(lines, sideText)
+        }
+    }
+
+    private fun formatNodes(nodes: Long): String = when {
+        nodes >= 1_000_000 -> String.format("%.1fM", nodes / 1_000_000.0)
+        nodes >= 1_000 -> String.format("%.0fK", nodes / 1_000.0)
+        else -> nodes.toString()
+    }
+
+    private fun cycleForcedSide() {
+        // 先读最新设置：用户可能刚在主界面改了思考时间/线程，不能拿悬浮层
+        // 打开时缓存的旧值把那些改动覆盖回去。
+        val latest = SettingsStore.load(this)
+        settings = latest.copy(
+            forcedSideToMove = AnalysisSettings.cycleSide(latest.forcedSideToMove),
+        )
+        SettingsStore.save(this, settings)
+        sideChip?.text = sideChipText(settings.forcedSideToMove)
+        toast("轮走方：${AnalysisSettings.sideLabel(settings.forcedSideToMove)}")
+    }
+
+    private fun sideChipText(side: Int): String = when (side) {
+        Pieces.RED -> "红"
+        Pieces.BLACK -> "黑"
+        else -> "自"
+    }
+
+    // ---------------------------------------------------------------- 微调
+
+    /**
+     * 微调模式：把网格直接叠在**真实游戏画面**上。
+     *
+     * 定标页只能拿到「打开定标时的那一帧」，而真实对局页可能有分析条、
+     * 状态栏等布局差异，导致网格差十几像素。这里让用户对着实际棋盘拖动
+     * 网格、双指缩放，点「存」写入。
+     */
+    private fun enterEditMode() {
+        if (editing) return
+        if (busy) {
+            toast("正在分析，请稍候再微调")
+            return
+        }
+        val capture = ScreenCaptureService.instance ?: run {
+            toast("请先在主界面「开始抓屏」")
+            return
+        }
+        val hint = hintView ?: return
+        val cal = lastCalibration?.takeIf {
+            it.imageWidth == capture.captureWidth &&
+                it.imageHeight == capture.captureHeight
+        } ?: CalibrationStore(this)
+            .loadFor(capture.captureWidth, capture.captureHeight) ?: run {
+            toast("请先在主界面「定标」")
+            return
+        }
+
+        editing = true
+        workingCal = cal
+        editStartCal = cal
+        hint.calibration = cal
+        hint.editing = true
+        hint.onTranslate = { dx, dy ->
+            workingCal = workingCal?.shift(dx, dy)
+            hint.calibration = workingCal
+            hint.invalidate()
+        }
+        hint.onScale = { factor ->
+            workingCal = workingCal?.shift(0f, 0f, factor)
+            hint.calibration = workingCal
+            hint.invalidate()
+        }
+
+        hintParams?.let { params ->
+            params.flags = params.flags and
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            runCatching { wm?.updateViewLayout(hint, params) }
+        }
+        sideChip?.visibility = View.GONE
+        trigger?.text = "存"
+        toast("拖动网格对齐棋盘（双指缩放），点「存」保存；长按「存」取消")
+    }
+
+    private fun saveEditMode() {
+        workingCal?.let {
+            CalibrationStore(this).save(it)
+            lastCalibration = it
+        }
+        exitEditMode()
+        toast("定标已保存，点「分」分析")
+    }
+
+    private fun cancelEditMode() {
+        workingCal = editStartCal
+        exitEditMode()
+        toast("已取消微调，恢复原网格")
+    }
+
+    private fun exitEditMode() {
+        editing = false
+        editStartCal = null
+        val hint = hintView
+        hint?.editing = false
+        hint?.onTranslate = null
+        hint?.onScale = null
+        hint?.clear()
+        hintParams?.let { params ->
+            params.flags = params.flags or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            runCatching { wm?.updateViewLayout(hint, params) }
+        }
+        sideChip?.visibility = View.VISIBLE
+        trigger?.text = "分"
+    }
+
+    // ---------------------------------------------------------------- 工具
+
+    private fun toast(text: String) {
+        main.post { Toast.makeText(this, text, Toast.LENGTH_SHORT).show() }
+    }
+
+    /**
+     * 棋盘区域的平均亮度差（0–255）。只看棋盘，避开状态栏时钟、头像等会动的 UI。
+     * 采样步长 12px，1080×2376 下约一万个点，几十毫秒。
+     */
+    private fun boardDiff(
+        a: Bitmap,
+        b: Bitmap,
+        cal: Calibration,
+    ): Double {
+        if (a.width != b.width || a.height != b.height) return 999.0
+        val w = a.width
+        val h = a.height
+        val x0 = (cal.left * w).toInt().coerceIn(0, w - 1)
+        val x1 = (cal.right * w).toInt().coerceIn(x0 + 1, w)
+        val y0 = (cal.top * h).toInt().coerceIn(0, h - 1)
+        val y1 = (cal.bottom * h).toInt().coerceIn(y0 + 1, h)
+        val bw = x1 - x0
+        val bh = y1 - y0
+        val size = bw * bh
+        if (diffPixelsA.size < size) diffPixelsA = IntArray(size)
+        if (diffPixelsB.size < size) diffPixelsB = IntArray(size)
+        // 一次 getPixels 比几万次 getPixel 的 JNI 往返快得多。
+        a.getPixels(diffPixelsA, 0, bw, x0, y0, bw, bh)
+        b.getPixels(diffPixelsB, 0, bw, x0, y0, bw, bh)
+
+        var sum = 0L
+        var count = 0
+        var y = 0
+        while (y < bh) {
+            var x = 0
+            while (x < bw) {
+                val idx = y * bw + x
+                val pa = diffPixelsA[idx]
+                val pb = diffPixelsB[idx]
+                val la = 299 * ((pa shr 16) and 0xFF) + 587 * ((pa shr 8) and 0xFF) +
+                    114 * (pa and 0xFF)
+                val lb = 299 * ((pb shr 16) and 0xFF) + 587 * ((pb shr 8) and 0xFF) +
+                    114 * (pb and 0xFF)
+                sum += abs(la - lb)
+                count++
+                x += 12
+            }
+            y += 12
+        }
+        return if (count == 0) 0.0 else sum.toDouble() / (count * 1000.0)
+    }
+
+    /**
+     * 每次分析都留一份现场：文本总是写；整屏 PNG 只在 debug 或用户开启时写。
+     *
+     * 用户报「识别不对」时，直接看 `last-analysis.png / .txt` 就能判断是
+     * 定标偏了、页面换了，还是游戏本身有遮罩/动画，不用靠猜。
+     */
+    private fun dumpDiagnostics(
+        bitmap: Bitmap,
+        calibration: Calibration,
+        recognition: Recognition,
+        settings: AnalysisSettings,
+    ) {
+        try {
+            val dir = getExternalFilesDir(null) ?: filesDir
+            // 整屏 PNG 默认不写：PNG 编码 + 写盘会给每次分析增加几百毫秒。
+            // 需要现场时在主界面把「诊断帧」打开。
+            if (settings.saveDiagnosticFrame) {
+                java.io.File(dir, "last-analysis.png").outputStream().use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+            }
+            val w = bitmap.width
+            val h = bitmap.height
+            java.io.File(dir, "last-analysis.txt").writeText(
+                buildString {
+                    appendLine("time=${System.currentTimeMillis()}")
+                    appendLine("frame=${w}x${h}")
+                    appendLine(
+                        "cal=" +
+                            "${(calibration.left * w).toInt()}," +
+                            "${(calibration.top * h).toInt()}," +
+                            "${(calibration.right * w).toInt()}," +
+                            "${(calibration.bottom * h).toInt()}",
+                    )
+                    appendLine(
+                        "pieces=${recognition.occupied().size} " +
+                            "flipped=${recognition.flipped} " +
+                            "misaligned=${recognition.misaligned} " +
+                            "align=${String.format("%.3f", recognition.alignmentMean())}",
+                    )
+                    appendLine(
+                        "side=${recognition.sideToMove} " +
+                            "reason=${recognition.sideReason}",
+                    )
+                    appendLine("fen=${Fen.serialize(recognition.board, recognition.sideToMove)}")
+                    appendLine("issues=${recognition.issues}")
+                    appendLine(
+                        "settings=movetime:${settings.movetimeMs} " +
+                            "threads:${settings.effectiveThreads()} " +
+                            "hash:${settings.hashMb} " +
+                            "player:${settings.playerSide} " +
+                            "forced:${settings.forcedSideToMove}",
+                    )
+                },
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "dump diagnostics failed", t)
+        }
+    }
+
+    /** 按住拖动改位置；短按分析；长按进入网格微调；微调模式下点按保存。 */
+    private inner class DragTouch : View.OnTouchListener {
+        private var downX = 0f
+        private var downY = 0f
+        private var startX = 0
+        private var startY = 0
+        private var moved = false
+        private var downTime = 0L
+
+        override fun onTouch(view: View, event: MotionEvent): Boolean {
+            val params = triggerParams ?: return false
+            val manager = wm ?: return false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    startX = params.x
+                    startY = params.y
+                    moved = false
+                    downTime = SystemClock.elapsedRealtime()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (abs(dx) > 12f || abs(dy) > 12f) moved = true
+                    if (moved) {
+                        params.x = startX + dx.toInt()
+                        params.y = startY + dy.toInt()
+                        runCatching { manager.updateViewLayout(view, params) }
+                        sideChipParams?.let { cp ->
+                            cp.x = params.x + (params.width - cp.width) / 2
+                            cp.y = params.y + params.height + chipGapPx
+                            runCatching { sideChip?.let { manager.updateViewLayout(it, cp) } }
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        val held = SystemClock.elapsedRealtime() - downTime
+                        when {
+                            editing -> {
+                                if (held >= 600) cancelEditMode() else saveEditMode()
+                            }
+                            busy -> analyseNow()
+                            held >= 600 -> enterEditMode()
+                            else -> analyseNow()
+                        }
+                    }
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}

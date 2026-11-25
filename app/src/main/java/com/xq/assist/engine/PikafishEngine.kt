@@ -1,0 +1,253 @@
+package com.xq.assist.engine
+
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/**
+ * 皮卡鱼 UCI 客户端（移植自 xq/engine/pikafish.py）。
+ *
+ * 引擎二进制以 `jniLibs/<abi>/libpikafish.so` 打包，运行时从
+ * `applicationInfo.nativeLibraryDir` 启动（Android 10+ 只允许从这个目录 exec）。
+ * 每次分析都发完整 FEN；引擎返回的着法还要过规则校验。
+ */
+class PikafishEngine(
+    private val binary: File,
+    private val nnue: File,
+    private val threads: Int = 2,
+    private val hashMb: Int = 64,
+) {
+
+    companion object {
+        private const val EXIT = "\u0000EXIT"
+        private const val HANDSHAKE_TIMEOUT_MS = 15_000L
+        private const val READY_TIMEOUT_MS = 30_000L
+        private const val SEARCH_EXTRA_MS = 3_000L
+    }
+
+    data class SearchResult(
+        val bestMove: String?,
+        val scoreCp: Int?,
+        val mateIn: Int?,
+        val depth: Int?,
+        val nodes: Long?,
+        val elapsedMs: Double,
+        val pv: String?,
+    )
+
+    private var process: Process? = null
+    private var writer: OutputStreamWriter? = null
+    private var reader: Thread? = null
+    private val lines = LinkedBlockingQueue<String>()
+    private val ioLock = Any()
+
+    @Volatile
+    private var generation = 0
+
+    /** 每次启动/杀掉引擎都递增；旧 reader 不得再向新会话投递退出哨兵。 */
+    @Volatile
+    private var readerGeneration = 0
+
+    var name: String? = null
+        private set
+
+    val isRunning: Boolean get() = process?.isAlive == true
+
+    @Synchronized
+    fun start() {
+        if (isRunning) return
+        require(binary.isFile) { "找不到引擎：${binary.absolutePath}" }
+        require(nnue.isFile && nnue.length() > 10_000_000) {
+            "缺少 NNUE 权重（${nnue.absolutePath}），请先下载"
+        }
+
+        val p = ProcessBuilder(binary.absolutePath)
+            .directory(binary.parentFile)
+            .redirectErrorStream(true)
+            .start()
+        process = p
+        writer = OutputStreamWriter(p.outputStream, Charsets.UTF_8)
+        lines.clear()
+
+        val readerId = ++readerGeneration
+        reader = Thread({
+            try {
+                BufferedReader(InputStreamReader(p.inputStream, Charsets.UTF_8)).use { br ->
+                    while (true) {
+                        val line = br.readLine() ?: break
+                        // 引擎已被新会话取代时，旧 reader 的输出一律丢弃。
+                        if (readerId != readerGeneration) break
+                        if (line.isNotBlank()) lines.put(line)
+                    }
+                }
+            } catch (_: Throwable) {
+                // 进程被结束时会抛，交给哨兵处理
+            } finally {
+                if (readerId == readerGeneration) lines.put(EXIT)
+            }
+        }, "pikafish-reader").apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            handshake()
+        } catch (t: Throwable) {
+            kill()
+            throw t
+        }
+    }
+
+    private fun handshake() {
+        send("uci")
+        while (true) {
+            val line = nextLine(HANDSHAKE_TIMEOUT_MS)
+            Uci.parseIdName(line)?.let { name = it }
+            if (line.trim() == "uciok") break
+        }
+
+        setOption("Threads", threads)
+        setOption("Hash", hashMb)
+        setOption("EvalFile", nnue.absolutePath)
+
+        send("isready")
+        while (true) {
+            val line = nextLine(READY_TIMEOUT_MS)
+            if (Uci.isMissingNetwork(line)) {
+                throw IllegalStateException("引擎未加载权重：$line")
+            }
+            if (line.trim() == "readyok") return
+        }
+    }
+
+    /**
+     * 分析一个 FEN。
+     *
+     * @param onInfo 每条 info 回调（在调用线程上执行，界面需自行切线程）
+     */
+    fun analyse(
+        fen: String,
+        movetimeMs: Long,
+        onInfo: ((Uci.Info) -> Unit)? = null,
+    ): SearchResult {
+        if (!isRunning) start()
+
+        synchronized(ioLock) {
+            generation++
+            val gen = generation
+            drain()
+
+            send("position fen $fen")
+            send("go movetime $movetimeMs")
+
+            val started = System.nanoTime()
+            val deadline = started + (movetimeMs + SEARCH_EXTRA_MS) * 1_000_000L
+            var best: String? = null
+            var latest: Uci.Info? = null
+
+            while (true) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0) {
+                    runCatching { send("stop") }
+                    throw IllegalStateException("搜索超时")
+                }
+                if (gen != generation) {
+                    throw IllegalStateException("搜索已被新请求取代")
+                }
+
+                val line = nextLine(remainingMs)
+                if (Uci.isCriticalError(line)) {
+                    kill()
+                    throw IllegalStateException("引擎拒绝该局面：$line")
+                }
+                if (Uci.isMissingNetwork(line)) {
+                    kill()
+                    throw IllegalStateException("引擎未加载权重：$line")
+                }
+                if (line.startsWith("bestmove")) {
+                    best = Uci.parseBestMove(line)
+                    break
+                }
+                val info = Uci.parseInfo(line)
+                if (info != null) {
+                    if (info.scoreCp != null || info.mateIn != null) latest = info
+                    onInfo?.invoke(info)
+                }
+            }
+
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000.0
+            return SearchResult(
+                bestMove = best,
+                scoreCp = latest?.scoreCp,
+                mateIn = latest?.mateIn,
+                depth = latest?.depth,
+                nodes = latest?.nodes,
+                elapsedMs = elapsedMs,
+                pv = latest?.pv,
+            )
+        }
+    }
+
+    fun stop() {
+        generation++
+        if (isRunning) {
+            runCatching { send("stop") }
+        }
+    }
+
+    @Synchronized
+    fun close() {
+        val p = process ?: return
+        runCatching {
+            if (p.isAlive) {
+                send("quit")
+                p.waitFor(2, TimeUnit.SECONDS)
+            }
+        }
+        kill()
+    }
+
+    @Synchronized
+    fun kill() {
+        readerGeneration++
+        runCatching { process?.destroy() }
+        process = null
+        writer = null
+        reader = null
+    }
+
+    private fun send(command: String) {
+        val w = writer ?: throw IllegalStateException("引擎未启动")
+        w.write(command)
+        w.write("\n")
+        w.flush()
+    }
+
+    private fun setOption(name: String, value: Any) {
+        send("setoption name $name value $value")
+    }
+
+    private fun nextLine(timeoutMs: Long): String {
+        val line = lines.poll(timeoutMs.coerceAtLeast(1), TimeUnit.MILLISECONDS)
+            ?: throw IllegalStateException("引擎 ${timeoutMs}ms 内无响应")
+        if (line == EXIT) {
+            // 放回哨兵，后续调用也能立刻感知进程结束
+            lines.put(EXIT)
+            throw IllegalStateException("引擎进程已退出")
+        }
+        return line
+    }
+
+    private fun drain() {
+        while (true) {
+            val line = lines.poll() ?: return
+            if (line == EXIT) {
+                lines.put(EXIT)
+                return
+            }
+        }
+    }
+}
