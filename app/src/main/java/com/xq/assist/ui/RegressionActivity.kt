@@ -67,6 +67,44 @@ class RegressionActivity : Activity() {
                 "3,1=bk;3,3=bc;6,2=br;8,2=rc;6,4=rh;6,5=be;" +
                     "2,8=br;4,8=bp;6,8=bp;5,9=rk",
             ),
+            // 满盘（红在上，即玩家执黑视角）。这两张用来钉住「木盘判据
+            // 不会误伤真实棋子」：满盘 32 子必须一个不少。
+            Case(
+                "6.jpg", 70.22f, 665.24f, 1007.4f, 1685.2f,
+                "0,0=rr;1,0=rh;2,0=re;3,0=ra;4,0=rk;5,0=ra;6,0=re;7,0=rh;8,0=rr;" +
+                    "1,2=rc;7,2=rc;0,3=rp;2,3=rp;4,3=rp;6,3=rp;8,3=rp;" +
+                    "0,6=bp;2,6=bp;4,6=bp;6,6=bp;8,6=bp;1,7=bc;7,7=bc;" +
+                    "0,9=br;1,9=bh;2,9=be;3,9=ba;4,9=bk;5,9=ba;6,9=be;7,9=bh;8,9=br",
+            ),
+            // 满盘（黑在上）
+            Case(
+                "8.jpg", 70.22f, 665.24f, 1007.4f, 1685.2f,
+                "0,0=br;1,0=bh;2,0=be;3,0=ba;4,0=bk;5,0=ba;6,0=be;7,0=bh;8,0=br;" +
+                    "1,2=bc;7,2=bc;0,3=bp;2,3=bp;4,3=bp;6,3=bp;8,3=bp;" +
+                    "0,6=rp;2,6=rp;4,6=rp;6,6=rp;8,6=rp;1,7=rc;7,7=rc;" +
+                    "0,9=rr;1,9=rh;2,9=re;3,9=ra;4,9=rk;5,9=ra;6,9=re;7,9=rh;8,9=rr",
+            ),
+            // 中局（红在上）。这两张的棋盘外沿有「楚河/汉界/坐标数字」，
+            // 正是之前被误判成车马炮、把真实棋子挤成「多余X已丢弃」的原因；
+            // 木盘判据上线后必须做到零「多余」告警。
+            Case(
+                "5.jpg", 70.22f, 665.24f, 1007.4f, 1685.2f,
+                "1,0=rr;2,0=re;3,0=ra;4,0=rk;5,0=ra;6,0=re;8,1=rr;" +
+                    "2,2=rh;4,2=rc;8,2=rh;0,3=rp;4,3=rp;8,3=rp;" +
+                    "2,4=rp;6,4=rp;5,5=bh;" +
+                    "0,6=bp;2,6=rc;4,6=bp;8,6=bp;" +
+                    "1,7=bc;2,7=bh;6,7=bc;" +
+                    "1,9=br;2,9=be;3,9=ba;4,9=bk;5,9=ba;6,9=be;7,9=br",
+            ),
+            Case(
+                "7.jpg", 70.22f, 665.24f, 1007.4f, 1685.2f,
+                "1,0=rr;2,0=re;3,0=ra;5,0=ra;8,0=rr;" +
+                    "1,1=bc;4,1=rk;" +
+                    "2,2=rh;4,2=rc;6,2=bc;8,2=rh;" +
+                    "0,3=rp;4,3=rp;8,3=rp;2,4=rp;6,4=rp;5,5=bh;" +
+                    "0,6=bp;2,6=rc;4,6=bp;8,6=bp;2,7=bh;" +
+                    "1,9=br;2,9=be;3,9=ba;4,9=bk;5,9=ba;6,9=be;7,9=br",
+            ),
         )
 
         val CASES = listOf(
@@ -185,11 +223,8 @@ class RegressionActivity : Activity() {
             val cal = Calibration.fromCorners(
                 bmp.width, bmp.height, case.tlX, case.tlY, case.brX, case.brY,
             )
-            val result = Recognizer.recognize(
+            val result = GameSource.JJ_CHESS.recognize(
                 bmp, cal, jjTemplates,
-                emptyDarkRatioMax = GameSource.JJ_CHESS.emptyDarkRatioMax,
-                sampleRadius = GameSource.JJ_CHESS.sampleRadius,
-                usePieceNet = GameSource.JJ_CHESS.usePieceNet,
             )
             val expected = parseLabels(case.labels)
             val actual = result.cells

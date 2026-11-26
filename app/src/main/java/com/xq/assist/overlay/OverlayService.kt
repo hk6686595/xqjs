@@ -59,6 +59,14 @@ class OverlayService : Service() {
         /** 悬浮层自动精修的时间上限（秒）。 */
         private const val AUTO_REFINE_SECONDS = 8.0
 
+        /**
+         * 前台检测周期。
+         *
+         * 1.2s 是「切走游戏后悬浮层不碍事」和「切回来立刻出现」之间的折中：
+         * 再短会白白唤醒 CPU，再长用户会觉得反应迟钝。
+         */
+        private const val FOREGROUND_CHECK_MS = 1_200L
+
         @Volatile
         var isShowing = false
             private set
@@ -108,6 +116,11 @@ class OverlayService : Service() {
 
     private var lastInfoUiMs = 0L
     private var chipGapPx = 0
+
+    /** 前台联动：当前是否挂着窗口、是否已启动检测。 */
+    private var overlayAttached = false
+    private var foregroundWatchRunning = false
+    private val foregroundHandler = Handler(Looper.getMainLooper())
 
     /** 悬浮层的屏幕宽度（显示时记录，拖拽时用来判断圆片放左边还是右边）。 */
     private var screenWidthPx = 0
@@ -263,8 +276,10 @@ class OverlayService : Service() {
         sideChip = chip
         sideChipParams = cp
         isShowing = true
+        overlayAttached = true
 
         warmUpAsync()
+        startForegroundWatch()
         // 标注关掉时明确说一声：它是「分」分析后最主要的核对手段，
         // 用户很容易在不知情的情况下把它关了，然后以为功能坏了。
         toast(
@@ -279,6 +294,7 @@ class OverlayService : Service() {
     private fun hideOverlay() {
         // 关闭悬浮层时尽快停下抓帧/精修/搜索。
         cancelRequested = true
+        stopForegroundWatch()
         val manager = wm
         if (manager != null) {
             hintView?.let { runCatching { manager.removeView(it) } }
@@ -292,6 +308,74 @@ class OverlayService : Service() {
         sideChip = null
         sideChipParams = null
         isShowing = false
+    }
+
+    // ------------------------------------------------------------ 前台联动
+
+    /**
+     * 游戏不在前台时自动收起悬浮层，回到游戏再显示。
+     *
+     * 收起用的是「自己关掉」而不是 stopSelf：服务活着，模板与引擎都还在，
+     * 切回游戏能立刻恢复，不用重新预热。
+     *
+     * 判据拿不到（没开「使用情况访问」）时**不做任何事**：宁可悬浮层一直挂着，
+     * 也不能让它莫名其妙消失。
+     */
+    private fun startForegroundWatch() {
+        if (foregroundWatchRunning) return
+        foregroundWatchRunning = true
+        foregroundHandler.postDelayed(foregroundTick, FOREGROUND_CHECK_MS)
+    }
+
+    private fun stopForegroundWatch() {
+        foregroundWatchRunning = false
+        foregroundHandler.removeCallbacks(foregroundTick)
+    }
+
+    private val foregroundTick = object : Runnable {
+        override fun run() {
+            if (!foregroundWatchRunning) return
+            if (isShowing && !editing && !busy) {
+                val gamePkgs = listOf(settings.gameSource.packageName)
+                val onGame = ForegroundWatch.isGameForeground(this@OverlayService, gamePkgs)
+                val selfAhead = ForegroundWatch.isSelfForeground(this@OverlayService)
+                when {
+                    // 明确在游戏里：补回悬浮层（可能刚被收起）。
+                    onGame == true -> if (!overlayAttached) attachOverlayViews()
+                    // 明确不在游戏：收起，但服务与缓存都保留。
+                    onGame == false && !selfAhead -> if (overlayAttached) detachOverlayViews()
+                    // onGame == null：判不了，保持现状。
+                }
+            }
+            foregroundHandler.postDelayed(this, FOREGROUND_CHECK_MS)
+        }
+    }
+
+    /** 只摘窗口，不清缓存、不停服务。 */
+    private fun detachOverlayViews() {
+        if (!overlayAttached) return
+        val manager = wm
+        if (manager != null) {
+            hintView?.let { runCatching { manager.removeView(it) } }
+            trigger?.let { runCatching { manager.removeView(it) } }
+            sideChip?.let { runCatching { manager.removeView(it) } }
+        }
+        overlayAttached = false
+    }
+
+    /** 把之前摘掉的窗口重新挂上（沿用同一批 View 与 LayoutParams）。 */
+    private fun attachOverlayViews() {
+        if (overlayAttached) return
+        val manager = wm ?: return
+        val h = hintView
+        val t = trigger
+        val c = sideChip
+        if (h == null || t == null) return
+        hintParams?.let { runCatching { manager.addView(h, it) } }
+        triggerParams?.let { runCatching { manager.addView(t, it) } }
+        if (c != null) sideChipParams?.let { runCatching { manager.addView(c, it) } }
+        overlayAttached = true
+        h.invalidate()
     }
 
     private fun reattachAfterCapture(
@@ -308,6 +392,8 @@ class OverlayService : Service() {
         if (h != null && hp != null) runCatching { manager.addView(h, hp) }
         if (t != null && tp != null) runCatching { manager.addView(t, tp) }
         if (c != null && cp != null) runCatching { manager.addView(c, cp) }
+        // 抓帧时摘过窗口，这里挂回去要同步状态，否则前台联动会以为还没挂。
+        overlayAttached = h != null
     }
 
     // ---------------------------------------------------------------- 预热
@@ -486,9 +572,7 @@ class OverlayService : Service() {
                     tpl,
                     settings.playerSide,
                     settings.forcedSideToMove,
-                    settings.gameSource.emptyDarkRatioMax,
-                    settings.gameSource.sampleRadius,
-                    settings.gameSource.usePieceNet,
+                    settings.gameSource,
                 )
                 var chosen = CalibrationPicker.best(evaluated)
                 var usedCalibration = chosen?.calibration ?: candidates.first()
@@ -528,8 +612,7 @@ class OverlayService : Service() {
                             start = seedCal,
                             templates = tpl,
                             maxSeconds = AUTO_REFINE_SECONDS,
-                            emptyDarkRatioMax = settings.gameSource.emptyDarkRatioMax,
-                            radiusFrac = settings.gameSource.sampleRadius,
+                            source = settings.gameSource,
                             shouldCancel = {
                                 cancelRequested || token != analysisToken || !isShowing
                             },
@@ -541,15 +624,12 @@ class OverlayService : Service() {
                     if (refined != null && refined.reason == null) {
                         usedCalibration = refined.calibration
                         CalibrationStore(this).save(usedCalibration)
-                        recognition = Recognizer.recognize(
+                        recognition = settings.gameSource.recognize(
                             frame,
                             usedCalibration,
                             tpl,
                             settings.playerSide,
                             settings.forcedSideToMove,
-                            emptyDarkRatioMax = settings.gameSource.emptyDarkRatioMax,
-                            sampleRadius = settings.gameSource.sampleRadius,
-                            usePieceNet = settings.gameSource.usePieceNet,
                         )
                         Log.i(
                             TAG,
@@ -601,11 +681,14 @@ class OverlayService : Service() {
 
                 // 网格未对齐/丢子/低置信时不要出箭头：这类结果往往「看起来
                 // 合法」，但局部棋子已经错位，照着走比不提示更危险。
+                //
+                // 「多余的X已丢弃」不算：它表示某个兵种超量后已经被修正干净，
+                // 棋盘本身是可信的。把它当阻断条件会让整盘直接拒绝出招
+                // （JJ 实测 3/5/7 三张都栽在这条上）。
                 val gridIssue = result.issues.firstOrNull {
                     it.contains("网格可能没对齐") ||
                         it.contains("已忽略") ||
-                        it.contains("置信度过低") ||
-                        it.contains("多余")
+                        it.contains("置信度过低")
                 }
                 if (gridIssue != null) {
                     main.post {

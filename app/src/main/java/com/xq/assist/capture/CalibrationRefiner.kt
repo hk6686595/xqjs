@@ -42,6 +42,9 @@ object CalibrationRefiner {
     /** 当前精修使用的取样半径（必须与切模板时一致，见 GameSource.sampleRadius）。 */
     private val sampleRadius = ThreadLocal.withInitial { 0.34f }
 
+    /** 当前精修对应的游戏来源；判空/取样/融合参数全部由它带出。 */
+    private val source = ThreadLocal.withInitial { GameSource.TIAN_TIAN }
+
     private class Evaluation(
         val count: Int,
         val mean: Float,
@@ -58,11 +61,11 @@ object CalibrationRefiner {
         maxCandidates: Int = 24,
         maxSeconds: Double = DEFAULT_MAX_SECONDS,
         shouldCancel: (() -> Boolean)? = null,
-        emptyDarkRatioMax: Float = 0.08f,
-        radiusFrac: Float = 0.34f,
+        source: GameSource = GameSource.TIAN_TIAN,
     ): Result {
-        emptyThreshold.set(emptyDarkRatioMax)
-        sampleRadius.set(radiusFrac)
+        this.source.set(source)
+        emptyThreshold.set(source.emptyDarkRatioMax)
+        sampleRadius.set(source.sampleRadius)
         val deadline = System.nanoTime() +
             (maxSeconds * 1_000_000_000.0).toLong()
 
@@ -260,6 +263,13 @@ object CalibrationRefiner {
                 image, calibration, templates,
                 checkScene = false,
                 emptyDarkRatioMax = emptyThreshold.get(),
+                sampleRadius = sampleRadius.get(),
+                usePieceNet = source.get().usePieceNet,
+                minDiskRatio = if (source.get().requireWarmDisk) {
+                    source.get().minDiskRatio
+                } else {
+                    0f
+                },
             )
         } catch (t: Throwable) {
             return Evaluation(0, 0f, 0, 0f, "识别异常：${t.message}", calibration)
@@ -314,7 +324,11 @@ object CalibrationRefiner {
         for (y in 0 until Board.ROWS) {
             for (x in 0 until Board.COLS) {
                 val (cx, cy) = calibration.point(x, y, w, h)
-                if (Recognizer.isCellEmpty(image, cx, cy, radius, emptyThreshold.get())) continue
+                if (Recognizer.isCellEmpty(
+                        image, cx, cy, radius, emptyThreshold.get(),
+                        if (source.get().requireWarmDisk) source.get().minDiskRatio else 0f,
+                    )
+                ) continue
                 val patch = Recognizer.patchAt(image, cx, cy, radius, size) ?: continue
                 sum += templates.fastBestScore(patch)
                 count++

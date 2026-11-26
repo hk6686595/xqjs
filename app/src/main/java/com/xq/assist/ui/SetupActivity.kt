@@ -215,8 +215,7 @@ class SetupActivity : Activity() {
                     image = bitmap,
                     start = start,
                     templates = tpl,
-                    emptyDarkRatioMax = source.emptyDarkRatioMax,
-                    radiusFrac = source.sampleRadius,
+                    source = source,
                     maxSeconds = CalibrationRefiner.DEFAULT_MAX_SECONDS,
                     shouldCancel = {
                         refineCancelled || generation != pickGeneration

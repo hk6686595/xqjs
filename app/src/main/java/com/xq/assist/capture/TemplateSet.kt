@@ -21,6 +21,21 @@ object PixelMath {
         val b = color and 0xFF
         return (299 * r + 587 * g + 114 * b) / 1000
     }
+
+    /**
+     * 是否属于棋子那种「亮而偏暖」的木质圆盘。
+     *
+     * 判据：平均亮度 > 110 且 R−B > 40。JJ 棋盘的青灰石纹底、楚河汉界、
+     * 坐标数字都远达不到这个温暖度，实测落在 0.00；棋子圆盘面积占比
+     * ≥0.50（见 Recognizer.Sample.diskRatio）。
+     */
+    fun isWarmDisk(color: Int): Boolean {
+        val r = (color shr 16) and 0xFF
+        val g = (color shr 8) and 0xFF
+        val b = color and 0xFF
+        val bright = (r + g + b) / 3f
+        return bright > 110f && (r - b) > 40
+    }
 }
 
 /**

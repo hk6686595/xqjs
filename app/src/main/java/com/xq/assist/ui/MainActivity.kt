@@ -26,6 +26,7 @@ import com.xq.assist.engine.AnalysisSettings
 import com.xq.assist.engine.EngineHolder
 import com.xq.assist.engine.NnueAssets
 import com.xq.assist.engine.SettingsStore
+import com.xq.assist.overlay.ForegroundWatch
 import com.xq.assist.overlay.OverlayService
 import com.xq.assist.service.ScreenCaptureService
 import java.io.File
@@ -122,6 +123,10 @@ class MainActivity : Activity() {
             text = "悬浮提示"
             setOnClickListener { toggleOverlay() }
         }
+        val btnAutoHide = Button(this).apply {
+            text = "自动收起"
+            setOnClickListener { openUsageAccess() }
+        }
 
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -142,6 +147,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             addView(btnSetup)
             addView(btnOverlay)
+            addView(btnAutoHide)
         }
 
         btnMovetime = Button(this).apply {
@@ -187,20 +193,26 @@ class MainActivity : Activity() {
             }
         }
 
+        // 一行最多 3 个按钮：窄屏上横排 4~5 个会把最后一个挤出屏幕
+        // （之前「标注」就是这么被挤掉的）。
         val settingsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            addView(btnGameSource)
             addView(btnMovetime)
-            addView(btnThreads)
-            addView(btnHash)
         }
         val settingsRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            addView(btnGameSource)
+            addView(btnThreads)
+            addView(btnHash)
+            addView(btnCellLabels)
+        }
+        val settingsRow3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
             addView(btnPlayerSide)
             addView(btnForcedSide)
-            addView(btnCellLabels)
             addView(btnDiagnostics)
         }
 
@@ -219,6 +231,7 @@ class MainActivity : Activity() {
             addView(buttons3)
             addView(settingsRow)
             addView(settingsRow2)
+            addView(settingsRow3)
             addView(
                 preview,
                 LinearLayout.LayoutParams(
@@ -407,10 +420,28 @@ class MainActivity : Activity() {
             OverlayService.ACTION_SHOW
         }
         startService(Intent(this, OverlayService::class.java).apply { this.action = action })
-        status.text = if (action == OverlayService.ACTION_SHOW) {
-            "悬浮提示已开启：点屏幕右侧圆形「分」按钮分析"
+        if (action == OverlayService.ACTION_SHOW) {
+            // 悬浮层会随「游戏是否在前台」自动收起/恢复，这个判断要靠
+            // 「使用情况访问」权限。没授权时功能仍然可用，只是不会自动收起。
+            status.text = if (ForegroundWatch.canDetectForeground(this)) {
+                "悬浮提示已开启：点屏幕右侧圆形「分」按钮分析（切出游戏会自动收起）"
+            } else {
+                "悬浮提示已开启：点「分」按钮分析\n" +
+                    "未授权「使用情况访问」，切出游戏时不会自动收起（可点「自动收起」授权）"
+            }
         } else {
-            "悬浮提示已关闭"
+            status.text = "悬浮提示已关闭"
+        }
+    }
+
+    /** 引导用户授予「使用情况访问」权限，悬浮层才能感知游戏是否在前台。 */
+    private fun openUsageAccess() {
+        val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+        try {
+            startActivity(intent)
+            status.text = "请找到「天天象棋助手」并允许「使用情况访问」，返回后即可生效"
+        } catch (t: Throwable) {
+            status.text = "无法打开使用情况访问设置：${t.message}"
         }
     }
 

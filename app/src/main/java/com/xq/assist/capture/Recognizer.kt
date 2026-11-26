@@ -103,6 +103,15 @@ object Recognizer {
         val width: Int,
         val height: Int,
         val darkRatio: Float,
+        /**
+         * 取样框内「暖色亮部」像素占比，即木质圆盘的面积占比。
+         *
+         * 用来挡掉「棋盘上的文字」被读成棋子：JJ 棋盘的楚河汉界、坐标数字、
+         * 「JJ象棋」水印都是深色笔画但没有木盘，实测 disk 恒为 0.00，
+         * 而真实棋子的圆盘面积占比 ≥0.50（n=216 最小 0.504，中位 0.653）。
+         * 天天象棋的浅木底会让空格也接近 1.0，所以这个判据**只在 JJ 启用**。
+         */
+        val diskRatio: Float,
     )
 
     fun recognize(
@@ -115,6 +124,7 @@ object Recognizer {
         emptyDarkRatioMax: Float = EMPTY_DARK_RATIO_MAX,
         sampleRadius: Float = SAMPLE_RADIUS,
         usePieceNet: Boolean = true,
+        minDiskRatio: Float = 0f,
     ): Recognition {
         val width = bitmap.width
         val height = bitmap.height
@@ -138,6 +148,12 @@ object Recognizer {
                     cells.add(
                         CellGuess(x, y, Pieces.EMPTY, emptyConfidence(sample.darkRatio, emptyDarkRatioMax)),
                     )
+                    continue
+                }
+                // JJ 专用：棋盘文字有暗像素但没有木盘，必须挡掉，否则这些
+                // 幽灵子会占掉兵种配额（见 GameSource.requireWarmDisk）。
+                if (minDiskRatio > 0f && sample.diskRatio < minDiskRatio) {
+                    cells.add(CellGuess(x, y, Pieces.EMPTY, emptyConfidence(sample.darkRatio, emptyDarkRatioMax)))
                     continue
                 }
                 val patch = toPatch(sample)
@@ -333,10 +349,24 @@ object Recognizer {
         val px = IntArray(cw * ch)
         bitmap.getPixels(px, 0, cw, x0, y0, cw, ch)
         var dark = 0
-        for (p in px) {
-            if (PixelMath.luminance(p) < DARK_LUM) dark++
+        var disk = 0
+        var diskTotal = 0
+        val r2 = radius * radius
+        for (row in 0 until ch) {
+            val dy = (y0 + row) - cy
+            for (col in 0 until cw) {
+                val p = px[row * cw + col]
+                if (PixelMath.luminance(p) < DARK_LUM) dark++
+                // 木盘占比只统计圆内，方形四角属于棋盘底纹会虚高。
+                val dx = (x0 + col) - cx
+                if (dx * dx + dy * dy <= r2) {
+                    diskTotal++
+                    if (PixelMath.isWarmDisk(p)) disk++
+                }
+            }
         }
-        return Sample(bitmap, x0, y0, px, cw, ch, dark.toFloat() / px.size)
+        val diskRatio = if (diskTotal > 0) disk.toFloat() / diskTotal else 0f
+        return Sample(bitmap, x0, y0, px, cw, ch, dark.toFloat() / px.size, diskRatio)
     }
 
     private fun toPatch(sample: Sample, size: Int = TemplateSet.TPL_SIZE): FloatArray? {
@@ -367,9 +397,13 @@ object Recognizer {
     fun isCellEmpty(
         bitmap: Bitmap, cx: Float, cy: Float, radius: Float,
         emptyDarkRatioMax: Float = EMPTY_DARK_RATIO_MAX,
+        minDiskRatio: Float = 0f,
     ): Boolean {
         val sample = sample(bitmap, cx, cy, radius) ?: return true
-        return sample.darkRatio < emptyDarkRatioMax
+        if (sample.darkRatio < emptyDarkRatioMax) return true
+        // 与 recognize() 保持一致：漏了这一步，精修会按「文字也算棋子」的
+        // 旧规则挑网格，选出来的定标和真正识别时对不上。
+        return minDiskRatio > 0f && sample.diskRatio < minDiskRatio
     }
 
     fun patchAt(
