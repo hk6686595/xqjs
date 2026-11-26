@@ -441,7 +441,23 @@ class MainActivity : Activity() {
     /** 引导用户授予「使用情况访问」权限，悬浮层才能感知游戏是否在前台。 */
     private fun openUsageAccess() {
         if (ForegroundWatch.hasUsageAccess(this)) {
-            status.text = "「使用情况访问」已授权：切出游戏会自动收起悬浮层"
+            // 已授权时把当前识别结果直接显示出来：用户不用 adb 就能确认
+            // 包名匹配是否正确（切换游戏后回来点一次即可对照）。
+            val now = ForegroundWatch.foregroundPackage(this)
+            val targets = listOf(settings.gameSource.packageName)
+            val matched = now != null && targets.any { now == it || now.startsWith("$it.") }
+            status.text = buildString {
+                append("「使用情况访问」已授权，切出游戏会自动收起\n")
+                append("当前前台：${now ?: "读取不到"}\n")
+                append("识别目标：${settings.gameSource.label}（${targets.first()}）\n")
+                append(
+                    when {
+                        now == null -> "读不到前台应用；若切换游戏后一直如此，请重开本应用"
+                        matched -> "✓ 匹配，在游戏里会显示悬浮层"
+                        else -> "✗ 不匹配：当前前台不是所选游戏，悬浮层会被收起"
+                    },
+                )
+            }
             return
         }
         // 优先带 package 定位到本应用那一项（部分 ROM 支持），

@@ -117,9 +117,12 @@ class OverlayService : Service() {
     private var lastInfoUiMs = 0L
     private var chipGapPx = 0
 
-    /** 前台联动：当前是否挂着窗口、是否已启动检测。 */
+    /** 前台联动：窗口是否挂在 WindowManager 上、是否因「游戏不在前台」被隐藏。 */
     private var overlayAttached = false
+    private var overlayVisible = true
     private var foregroundWatchRunning = false
+    /** 上一次看到的前台包名，仅用于日志去重。 */
+    private var lastForegroundPkg: String? = null
     private val foregroundHandler = Handler(Looper.getMainLooper())
 
     /** 悬浮层的屏幕宽度（显示时记录，拖拽时用来判断圆片放左边还是右边）。 */
@@ -277,6 +280,7 @@ class OverlayService : Service() {
         sideChipParams = cp
         isShowing = true
         overlayAttached = true
+        overlayVisible = true
 
         warmUpAsync()
         startForegroundWatch()
@@ -308,6 +312,8 @@ class OverlayService : Service() {
         sideChip = null
         sideChipParams = null
         isShowing = false
+        overlayAttached = false
+        overlayVisible = true
     }
 
     // ------------------------------------------------------------ 前台联动
@@ -335,47 +341,109 @@ class OverlayService : Service() {
     private val foregroundTick = object : Runnable {
         override fun run() {
             if (!foregroundWatchRunning) return
-            if (isShowing && !editing && !busy) {
-                val gamePkgs = listOf(settings.gameSource.packageName)
-                val onGame = ForegroundWatch.isGameForeground(this@OverlayService, gamePkgs)
-                val selfAhead = ForegroundWatch.isSelfForeground(this@OverlayService)
-                when {
-                    // 明确在游戏里：补回悬浮层（可能刚被收起）。
-                    onGame == true -> if (!overlayAttached) attachOverlayViews()
-                    // 明确不在游戏：收起，但服务与缓存都保留。
-                    onGame == false && !selfAhead -> if (overlayAttached) detachOverlayViews()
-                    // onGame == null：判不了，保持现状。
+            // 整个 tick 必须包在 try 里：一旦抛异常，postDelayed 就永远排不上，
+            // 前台联动会静默失效（表现为「退出去会收起，回游戏却再也不显示」）。
+            try {
+                // 窗口被意外摘掉（例如抓帧后 addView 失败）时，哪怕游戏一直在
+                // 前台，也要把它挂回去；否则用户只能重启悬浮层。
+                if (isShowing && !editing && !busy && !overlayAttached) {
+                    remountOverlayViews()
+                }
+                if (isShowing && !editing && !busy && overlayAttached) {
+                    val gamePkgs = listOf(settings.gameSource.packageName)
+                    // 一次查询同时得出「在游戏里」「在本应用里」两个结论，
+                    // 每个 tick 只读一次 UsageStats。
+                    val nowPkg = ForegroundWatch.foregroundPackage(this@OverlayService)
+                    if (nowPkg != lastForegroundPkg) {
+                        Log.i(TAG, "foreground=$nowPkg target=${gamePkgs.first()}")
+                        lastForegroundPkg = nowPkg
+                    }
+                    val selfPkg = packageName
+                    val onGame = nowPkg?.let { pkg ->
+                        gamePkgs.any { pkg == it || pkg.startsWith("$it.") }
+                    }
+                    val selfAhead = nowPkg == selfPkg
+                    when {
+                        // 明确在游戏里：显示（可能刚被收起来）。
+                        onGame == true -> setOverlayVisible(true)
+                        // 明确不在游戏、也不是本应用：收起，但服务与缓存都保留。
+                        onGame == false && !selfAhead -> setOverlayVisible(false)
+                        // nowPkg == null：判不了，保持现状。
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "foreground tick failed", t)
+            } finally {
+                if (foregroundWatchRunning) {
+                    foregroundHandler.postDelayed(this, FOREGROUND_CHECK_MS)
                 }
             }
-            foregroundHandler.postDelayed(this, FOREGROUND_CHECK_MS)
         }
     }
 
-    /** 只摘窗口，不清缓存、不停服务。 */
-    private fun detachOverlayViews() {
-        if (!overlayAttached) return
-        val manager = wm
-        if (manager != null) {
-            hintView?.let { runCatching { manager.removeView(it) } }
-            trigger?.let { runCatching { manager.removeView(it) } }
-            sideChip?.let { runCatching { manager.removeView(it) } }
-        }
-        overlayAttached = false
-    }
-
-    /** 把之前摘掉的窗口重新挂上（沿用同一批 View 与 LayoutParams）。 */
-    private fun attachOverlayViews() {
-        if (overlayAttached) return
+    /**
+     * 自愈：把窗口重新挂回 WindowManager。
+     *
+     * 只在检测到 overlayAttached=false 时调用。addView 的失败必须保持 false
+     * 让下个 tick 继续重试，而不是像早期版本那样乐观地把状态置成 true 后
+     * 再也不管。
+     *
+     * 注意：抓帧前需要把悬浮层真正从 WindowManager 摘掉（否则会被录进画面），
+     * 那条路径仍然是 removeView/addView，见 reattachAfterCapture。
+     */
+    private fun remountOverlayViews() {
         val manager = wm ?: return
-        val h = hintView
-        val t = trigger
+        val h = hintView ?: return
+        val t = trigger ?: return
+        var ok = true
+        if (h.parent == null && !h.isAttachedToWindow) {
+            val hp = hintParams
+            if (hp != null) {
+                ok = runCatching { manager.addView(h, hp) }.isSuccess && ok
+            } else {
+                ok = false
+            }
+        }
+        if (t.parent == null && !t.isAttachedToWindow) {
+            val tp = triggerParams
+            if (tp != null) {
+                ok = runCatching { manager.addView(t, tp) }.isSuccess && ok
+            } else {
+                ok = false
+            }
+        }
         val c = sideChip
-        if (h == null || t == null) return
-        hintParams?.let { runCatching { manager.addView(h, it) } }
-        triggerParams?.let { runCatching { manager.addView(t, it) } }
-        if (c != null) sideChipParams?.let { runCatching { manager.addView(c, it) } }
-        overlayAttached = true
-        h.invalidate()
+        if (c != null && c.parent == null && !c.isAttachedToWindow) {
+            val cp = sideChipParams
+            if (cp != null) runCatching { manager.addView(c, cp) }
+        }
+        overlayAttached = ok
+        if (ok) {
+            applyOverlayVisibility()
+            Log.i(TAG, "overlay remounted")
+        }
+    }
+
+    /**
+     * 显示/收起悬浮层，靠**切换 View 可见性**而不是 addView/removeView。
+     *
+     * 早期版本用 addView/removeView 做这件事：addView 失败时异常被 runCatching
+     * 吞掉、状态位却已置成「已挂载」，于是再也不重试——实际表现就是
+     * 「切出去会收起，切回游戏再也显示不出来」。可见性切换幂等、不抛异常，
+     * 不会把窗口状态搞坏。
+     */
+    private fun setOverlayVisible(visible: Boolean, force: Boolean = false) {
+        if (!force && overlayVisible == visible) return
+        overlayVisible = visible
+        applyOverlayVisibility()
+        Log.i(TAG, "overlay visible=$visible")
+    }
+
+    private fun applyOverlayVisibility() {
+        val v = if (overlayVisible) View.VISIBLE else View.GONE
+        hintView?.visibility = v
+        trigger?.visibility = v
+        sideChip?.visibility = v
     }
 
     private fun reattachAfterCapture(
@@ -393,7 +461,12 @@ class OverlayService : Service() {
         if (t != null && tp != null) runCatching { manager.addView(t, tp) }
         if (c != null && cp != null) runCatching { manager.addView(c, cp) }
         // 抓帧时摘过窗口，这里挂回去要同步状态，否则前台联动会以为还没挂。
-        overlayAttached = h != null
+        // addView 失败时 runCatching 会静默，因此按「视图已挂载」这一事实
+        // 判断，而不是只看参数是否非空。
+        overlayAttached = h != null && (h.parent != null || h.isAttachedToWindow)
+        // 挂回去的 View 会保留挂起前的可见性；若当时正因「游戏不在前台」
+        // 被隐藏，这里再收一次，避免刚抓完就闪出来。
+        if (!overlayVisible) setOverlayVisible(false, force = true)
     }
 
     // ---------------------------------------------------------------- 预热
