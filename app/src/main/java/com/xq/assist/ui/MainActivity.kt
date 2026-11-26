@@ -23,8 +23,10 @@ import com.xq.assist.core.Board
 import com.xq.assist.core.Fen
 import com.xq.assist.core.Iccs
 import com.xq.assist.core.Notation
+import com.xq.assist.core.Pieces
 import com.xq.assist.engine.AnalysisSettings
 import com.xq.assist.engine.EngineHolder
+import com.xq.assist.engine.EngineKind
 import com.xq.assist.engine.NnueAssets
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.overlay.ForegroundWatch
@@ -60,6 +62,7 @@ class MainActivity : Activity() {
     private lateinit var btnDiagnostics: Button
     private lateinit var btnCellLabels: Button
     private lateinit var btnGameSource: Button
+    private lateinit var btnEngineKind: Button
     private lateinit var btnAutoHide: Button
     private lateinit var btnForgetPackages: Button
 
@@ -211,6 +214,11 @@ class MainActivity : Activity() {
                 updateSettings { it.copy(gameSource = GameSource.cycle(it.gameSource)) }
             }
         }
+        btnEngineKind = Button(this).apply {
+            setOnClickListener {
+                updateSettings { it.copy(engineKind = EngineKind.cycle(it.engineKind)) }
+            }
+        }
 
         // 一行最多 3 个按钮：窄屏上横排 4~5 个会把最后一个挤出屏幕
         // （之前「标注」就是这么被挤掉的）。
@@ -218,25 +226,26 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             addView(btnGameSource)
-            addView(btnMovetime)
+            addView(btnEngineKind)
         }
         val settingsRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            addView(btnMovetime)
             addView(btnThreads)
             addView(btnHash)
-            addView(btnCellLabels)
         }
         val settingsRow3 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            addView(btnCellLabels)
             addView(btnPlayerSide)
             addView(btnForcedSide)
-            addView(btnDiagnostics)
         }
         val settingsRow4 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            addView(btnDiagnostics)
             addView(btnForgetPackages)
         }
 
@@ -299,6 +308,13 @@ class MainActivity : Activity() {
         val hasTemplates = TemplateSet.available(assets, settings.gameSource)
         btnGameSource.text = "识别 " + settings.gameSource.label +
             if (hasTemplates) "" else "（缺模板）"
+        // 皮卡鱼缺权重时在按钮上直接标出来，避免用户切过去点「分」才发现。
+        btnEngineKind.text = "引擎 " + settings.engineKind.label +
+            when {
+                !settings.engineKind.needsNnue -> ""
+                NnueAssets.isReady(this) -> ""
+                else -> "（缺权重）"
+            }
     }
 
     private fun settingsSummary(): String = buildString {
@@ -376,25 +392,28 @@ class MainActivity : Activity() {
     }
 
     private fun engineSelfTest() {
-        if (!NnueAssets.isReady(this)) {
-            status.text = "缺少 NNUE 权重，请先点「下载权重」"
+        // 象眼走 JNI，不需要 NNUE 权重；只有皮卡鱼要检查。
+        if (settings.engineKind.needsNnue && !NnueAssets.isReady(this)) {
+            status.text = "缺少 NNUE 权重，请先点「下载权重」（或把引擎切到象眼）"
             return
         }
-        val binary = NnueAssets.engineBinary(this)
-        if (!binary.isFile) {
-            status.text = "安装包里缺少引擎：${binary.absolutePath}"
-            return
+        if (settings.engineKind == EngineKind.PIKAFISH) {
+            val binary = NnueAssets.engineBinary(this)
+            if (!binary.isFile) {
+                status.text = "安装包里缺少引擎：${binary.absolutePath}"
+                return
+            }
         }
 
         status.text = "引擎启动中（加载权重约 1–3 秒）…"
         Thread {
             try {
                 val engine = EngineHolder.get(this, settings)
-                engine.start()
-                val result = engine.analyse(Fen.INITIAL, settings.movetimeMs)
-
+                engine.warmUp()
                 val board = Board.initial()
-                val move = result.bestMove?.let { Iccs.parse(it) }
+                val result = engine.analyse(board, Pieces.RED, settings.movetimeMs)
+
+                val move = result.bestMove
                 val notation = if (move != null) Notation.notate(board, move) else "—"
                 val score = when {
                     result.mateIn != null -> "杀 ${abs(result.mateIn)} 步"
@@ -404,10 +423,11 @@ class MainActivity : Activity() {
 
                 runOnUiThread {
                     status.text = buildString {
-                        append("引擎：${engine.name}\n")
-                        append("最佳着法：${result.bestMove}（$notation）\n")
-                        append("评分：$score  深度：${result.depth}\n")
+                        append("引擎：${engine.label}\n")
+                        append("最佳着法：${if (move == null) "—" else "${move.fromX},${move.fromY}->${move.toX},${move.toY}"}（$notation）\n")
+                        append("评分：$score  深度：${result.depth ?: "—"}\n")
                         append("用时：${String.format("%.0f", result.elapsedMs)} ms")
+                        result.error?.let { append("\n注意：$it") }
                     }
                 }
             } catch (t: Throwable) {

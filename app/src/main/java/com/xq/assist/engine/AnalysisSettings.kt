@@ -24,6 +24,8 @@ data class AnalysisSettings(
     val showCellLabels: Boolean = true,
     /** 当前识别的游戏；决定加载哪一套棋子模板。 */
     val gameSource: GameSource = GameSource.TIAN_TIAN,
+    /** 使用哪个引擎做分析。 */
+    val engineKind: EngineKind = EngineKind.PIKAFISH,
     /**
      * 「自动收起」认可的前台包名，按 [GameSource.key] 分别记录。
      *
@@ -100,6 +102,7 @@ object SettingsStore {
     private const val KEY_DIAG_PNG = "save_diagnostic_png"
     private const val KEY_CELL_LABELS = "show_cell_labels"
     private const val KEY_GAME_SOURCE = "game_source"
+    private const val KEY_ENGINE_KIND = "engine_kind"
 
     /** 已学习到的前台包名，键是 GameSource.key。 */
     fun loadLearnedPackage(context: Context, source: GameSource): String? {
@@ -153,6 +156,9 @@ object SettingsStore {
             gameSource = GameSource.fromKey(
                 prefs.getString(KEY_GAME_SOURCE, defaults.gameSource.key),
             ),
+            engineKind = EngineKind.fromKey(
+                prefs.getString(KEY_ENGINE_KIND, defaults.engineKind.key),
+            ),
         )
     }
 
@@ -167,6 +173,7 @@ object SettingsStore {
             .putBoolean(KEY_DIAG_PNG, settings.saveDiagnosticFrame)
             .putBoolean(KEY_CELL_LABELS, settings.showCellLabels)
             .putString(KEY_GAME_SOURCE, settings.gameSource.key)
+            .putString(KEY_ENGINE_KIND, settings.engineKind.key)
             .apply()
     }
 

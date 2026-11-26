@@ -1,7 +1,10 @@
 # 安卓端助手（Kotlin）
 
-在手机上独立运行：`MediaProjection` 抓天天象棋画面 → 本地识别 → 皮卡鱼算招 →
+在手机上独立运行：`MediaProjection` 抓象棋画面 → 本地识别 → 引擎算招 →
 悬浮层画箭头。不依赖电脑，也不注入游戏进程。
+
+支持天天象棋与 JJ 象棋两套棋盘；引擎可选**皮卡鱼**（NNUE，最强）或
+**象眼**（JNI，零启动延迟）。
 
 ## 目录
 
@@ -10,7 +13,7 @@ android/
 ├── app/src/main/java/com/xq/assist/
 │   ├── core/      规则内核（Pieces/Board/Rules/Fen/Iccs/Notation）
 │   ├── capture/   定标 + 整盘识别（Recognizer/TemplateSet/PieceNet/GlyphOcr/CalibrationPicker）
-│   ├── engine/    皮卡鱼 UCI 客户端、权重下载、分析设置
+│   ├── engine/    引擎抽象（皮卡鱼 UCI / 象眼 JNI）、权重下载、分析设置
 │   ├── service/   MediaProjection 抓屏服务
 │   ├── overlay/   悬浮层（HintView + OverlayService）
 │   └── ui/        主界面 / 定标 / 识别回归自测
@@ -144,14 +147,51 @@ python tools\make_templates.py --shot jj-opening.jpg --corners 70,665,1007,1685 
 
 - JDK 17+（已在 JDK 21 上验证）
 - Android SDK（platform 36 / build-tools 36）
-- NDK r27+（用于编译皮卡鱼）
+- **NDK 28.x + CMake 3.22.1**（编译象眼；CMake 版本必须在 `app/build.gradle.kts`
+  的 `externalNativeBuild` 里一致）
 - **Gradle 9.3.1**（AGP 9.1 的最低要求；PATH 里的 8.x 会直接报版本错误）
 - `sdk.dir` 写在 `android/local.properties`
 
 > 如果机器上装的是旧 Gradle，用 Android Studio 自带的 Gradle，或直接调用
 > `~/.gradle/wrapper/dists/gradle-9.3.1-all/*/gradle-9.3.1/bin/gradle.bat`。
 
-## 编译引擎（只需做一次）
+> **项目路径不能含中文**：NDK 的 CMake 进程在中文路径下会以
+> `0xC0000409` 崩溃（只打印到「C compiler identification」就退出）。
+> 用目录联接绕过：
+>
+> ```powershell
+> New-Item -ItemType Junction -Path D:\xqassist-build `
+>     -Target "D:\...\天天象棋助手\安卓端"
+> cd D:\xqassist-build
+> gradle :app:assembleDebug
+> ```
+
+## 两个引擎
+
+| 引擎 | 协议 | 运行方式 | 权重 | 特点 |
+|---|---|---|---|---|
+| **皮卡鱼** Pikafish | UCI | 子进程 `libpikafish.so` | 需下载 48MB NNUE | 棋力最强，首次启动慢 |
+| **象眼** ElephantEye 3.31 | JNI | `libeleeye*.so` 静态链入 | 无 | 零启动延迟、内存 4MB，棋力中等 |
+
+主界面「引擎」按钮切换，设置在下次分析时生效。
+
+**为什么象眼走 JNI 而皮卡鱼走子进程**：Android 10+ 的 SELinux 只允许从
+`nativeLibraryDir` exec，所以皮卡鱼只能打包成 `lib*.so` 再当可执行文件跑；
+象眼是传统 C++ 内核，用 `-DCCHESS_A3800` 编译成「嵌入式库」分支后可以直接
+JNI 调用，连进程都不用起。
+
+**象眼的两个限制**（都已在代码里处理）：
+
+1. **无法中途停止**：`Search2.bStop` 是 `search.cpp` 的 file-static，JNI 够不到。
+   点「取消」后仍需等当前 movetime 跑完。
+2. **没有流式进度**：该分支不带 UCCI 文本协议，所以界面从「思考中」直接
+   跳到结果，不像皮卡鱼那样实时刷深度。
+
+坐标与 FEN 约定两边一致（都遵循「黑底线在前、红大写、`w`=红走」），
+所以「识别结果 → 引擎 → 着法回画」这条链不需要任何翻转。已用 90 格坐标
+往返 + 4 组着法编码往返验证。
+
+## 编译皮卡鱼引擎（只需做一次）
 
 ```powershell
 # 1) 拉源码

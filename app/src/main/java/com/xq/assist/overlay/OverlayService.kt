@@ -31,6 +31,7 @@ import com.xq.assist.core.Pieces
 import com.xq.assist.core.Rules
 import com.xq.assist.engine.AnalysisSettings
 import com.xq.assist.engine.EngineHolder
+import com.xq.assist.engine.EngineProgress
 import com.xq.assist.engine.NnueAssets
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.engine.Uci
@@ -886,7 +887,6 @@ class OverlayService : Service() {
                     return@Thread
                 }
 
-                val fenText = Fen.serialize(result.board, sideGuess.side)
                 val perspective = playerSide(result)
                 main.post {
                     if (token == analysisToken) {
@@ -900,33 +900,30 @@ class OverlayService : Service() {
                     }
                 }
                 val engine = EngineHolder.get(this, settings)
-                val onInfo: (Uci.Info) -> Unit = { info ->
+                val onInfo: (EngineProgress) -> Unit = { info ->
                     postSearchInfo(token, result, sideGuess.side, perspective, info)
                 }
 
                 val engineResult = try {
-                    engine.analyse(fenText, settings.movetimeMs, onInfo)
+                    engine.analyse(result.board, sideGuess.side, settings.movetimeMs, onInfo)
                 } catch (t: Throwable) {
                     if (cancelRequested || token != analysisToken) return@Thread
                     Log.w(TAG, "engine failed, restart once", t)
                     val fresh = EngineHolder.restart(this, settings)
-                    fresh.analyse(fenText, settings.movetimeMs, onInfo)
+                    fresh.analyse(result.board, sideGuess.side, settings.movetimeMs, onInfo)
                 }
                 if (cancelRequested || token != analysisToken) return@Thread
 
-                var move = engineResult.bestMove?.let { Iccs.parse(it) }
+                // 适配器已把 bestmove 解成 Move；这里再校验一次合法性，
+                // 绝不能把走到棋盘外的着法画给用户。
+                var move = engineResult.bestMove
                 var illegalBest = false
                 if (move != null && !Rules.isLegalMove(result.board, move, sideGuess.side)) {
-                    Log.w(TAG, "engine bestmove illegal: ${engineResult.bestMove}")
+                    Log.w(TAG, "engine bestmove illegal: ${move.fromX},${move.fromY}->${move.toX},${move.toY}")
                     move = null
                     illegalBest = true
                 }
-                val pv = if (move == null) {
-                    emptyList()
-                } else {
-                    engineResult.pv?.split(" ")?.mapNotNull { Iccs.parse(it) }
-                        ?: emptyList()
-                }
+                val pv = if (move == null) emptyList() else engineResult.pv
                 val scoreText = scoreText(
                     engineResult.scoreCp,
                     engineResult.mateIn,
@@ -1048,7 +1045,7 @@ class OverlayService : Service() {
         recognition: Recognition,
         sideToMove: Int,
         perspective: Int,
-        info: Uci.Info,
+        info: EngineProgress,
     ) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastInfoUiMs < INFO_THROTTLE_MS) return

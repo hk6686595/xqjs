@@ -6,6 +6,8 @@ local.properties
 .idea/
 .kotlin/
 captures/
+# NDK/CMake 的构建中间目录
+.cxx/
 
 # 引擎与权重（体积大，单独下载，见 README）
 app/src/main/jniLibs/**/libpikafish.so

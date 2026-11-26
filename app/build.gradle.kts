@@ -10,12 +10,27 @@ android {
         applicationId = "com.xq.assist"
         minSdk = 29
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.3.7"
+        versionCode = 13
+        versionName = "0.4.0"
 
         ndk {
             // 真机 arm64；雷电模拟器 x86_64（用于开发期联调）
             abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+
+        externalNativeBuild {
+            cmake {
+                // 象眼内核是 2004-2012 年的代码，关掉新标准的严格检查，
+                // 具体告警抑制在 CMakeLists 里用 -w 处理。
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 

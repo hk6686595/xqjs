@@ -8,17 +8,24 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 /**
- * 皮卡鱼 UCI 客户端（移植自 xq/engine/pikafish.py）。
+ * 通用 UCI 引擎客户端（皮卡鱼 / 佳佳 NewGG 共用）。
  *
- * 引擎二进制以 `jniLibs/<abi>/libpikafish.so` 打包，运行时从
+ * 二进制以 `jniLibs/<abi>/lib<id>.so` 打包，运行时从
  * `applicationInfo.nativeLibraryDir` 启动（Android 10+ 只允许从这个目录 exec）。
  * 每次分析都发完整 FEN；引擎返回的着法还要过规则校验。
+ *
+ * 两个引擎的差异只在「是否需要 NNUE 权重」：
+ * - 皮卡鱼：必须 setoption EvalFile 指向 .nnue，否则拒绝搜索；
+ * - 佳佳：纯传统搜索，没有权重文件。
+ * 所以 [nnue] 传 null 就跳过 EvalFile 与权重校验。
  */
 class PikafishEngine(
     private val binary: File,
-    private val nnue: File,
+    private val nnue: File?,
     private val threads: Int = 2,
     private val hashMb: Int = 64,
+    /** 引擎短名，仅用于日志/线程名，便于区分皮卡鱼与佳佳。 */
+    private val tag: String = "pikafish",
 ) {
 
     companion object {
@@ -60,8 +67,10 @@ class PikafishEngine(
     fun start() {
         if (isRunning) return
         require(binary.isFile) { "找不到引擎：${binary.absolutePath}" }
-        require(nnue.isFile && nnue.length() > 10_000_000) {
-            "缺少 NNUE 权重（${nnue.absolutePath}），请先下载"
+        if (nnue != null) {
+            require(nnue.isFile && nnue.length() > 10_000_000) {
+                "缺少 NNUE 权重（${nnue.absolutePath}），请先下载"
+            }
         }
 
         val p = ProcessBuilder(binary.absolutePath)
@@ -88,7 +97,7 @@ class PikafishEngine(
             } finally {
                 if (readerId == readerGeneration) lines.put(EXIT)
             }
-        }, "pikafish-reader").apply {
+        }, "$tag-reader").apply {
             isDaemon = true
             start()
         }
@@ -111,7 +120,9 @@ class PikafishEngine(
 
         setOption("Threads", threads)
         setOption("Hash", hashMb)
-        setOption("EvalFile", nnue.absolutePath)
+        // 只有带 NNUE 的引擎（皮卡鱼）才需要 EvalFile；佳佳没有这个选项，
+        // 发了反而可能被拒。
+        nnue?.let { setOption("EvalFile", it.absolutePath) }
 
         send("isready")
         while (true) {
