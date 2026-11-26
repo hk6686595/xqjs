@@ -4,7 +4,14 @@ import android.content.Context
 import org.json.JSONArray
 
 /**
- * 定标持久化：按截图分辨率存多份（残局页与对局页棋盘位置不同）。
+ * 定标持久化：按「游戏 + 截图分辨率」存多份。
+ *
+ * 必须按游戏分开：天天象棋与 JJ 的棋盘在屏幕上的位置、大小都不同
+ * （JJ 上方有头像与回合倒计时、下方有操作栏），混在一起会导致
+ * 切一次游戏就要重新标一次。
+ *
+ * 同一游戏同一分辨率也可能存多份（残局页/关卡页与对局页棋盘位置不同），
+ * 分析时逐份识别打分择优，而不是直接套用第一份。
  */
 class CalibrationStore(context: Context) {
 
@@ -22,41 +29,71 @@ class CalibrationStore(context: Context) {
         }
     }
 
-    /** 优先取分辨率完全匹配的一份；没有则退回最近保存的一份。 */
-    fun loadFor(width: Int, height: Int): Calibration? = candidatesFor(width, height).firstOrNull()
+    /** 某个游戏的所有定标（含「老版本未标注归属」的那些）。 */
+    fun loadForGame(source: GameSource): List<Calibration> {
+        val key = source.key
+        return loadAll().filter { it.gameKey.isEmpty() || it.gameKey == key }
+    }
 
     /**
-     * 所有可用于该分辨率的定标，分辨率完全匹配的排在前面。
+     * 可用于该游戏该分辨率的定标，分辨率完全匹配的排在前面。
      *
-     * 同一分辨率也可能存了多份（残局页/对局页棋盘位置不同），分析时应逐份
-     * 识别打分择优，而不是直接套用第一份。
+     * 「老版本未标注归属」的定标会排在**本游戏的专属定标之后**：
+     * 它们可能属于另一个游戏，只在没有更好选择时才用。
      */
-    fun candidatesFor(width: Int, height: Int): List<Calibration> {
-        val all = loadAll()
-        if (all.isEmpty()) return emptyList()
-        val exact = all.filter { it.imageWidth == width && it.imageHeight == height }
-        val rest = all.filterNot { it.imageWidth == width && it.imageHeight == height }
+    fun candidatesFor(source: GameSource, width: Int, height: Int): List<Calibration> {
+        val key = source.key
+        val mine = loadAll().filter { it.gameKey == key }
+        val legacy = loadAll().filter { it.gameKey.isEmpty() }
+        // 同一份定标不要同时出现在两个池子里（loadAll 各调用一次，需要去重）
+        val pool = (mine + legacy).distinctBy {
+            "${it.gameKey}|${it.left}|${it.right}|${it.top}|${it.bottom}" +
+                "|${it.imageWidth}x${it.imageHeight}"
+        }
+        if (pool.isEmpty()) return emptyList()
+        val exact = pool.filter { it.imageWidth == width && it.imageHeight == height }
+        val rest = pool.filterNot { it.imageWidth == width && it.imageHeight == height }
         return (exact + rest).take(4)
     }
 
+    /**
+     * 保存一份定标（会写入 [Calibration.gameKey] 标注归属）。
+     *
+     * 同一游戏同一分辨率的旧定标**保留**：对局页与关卡页的棋盘位置不同，
+     * 用户为两种页面各标一次是合理的，分析时择优即可。
+     */
     fun save(calibration: Calibration) {
         val kept = ArrayList<Calibration>()
         kept.add(calibration)
         for (other in loadAll()) {
-            if (Calibration.sameAs(other, calibration)) continue
+            if (Calibration.sameAs(other, calibration) &&
+                other.gameKey == calibration.gameKey
+            ) {
+                continue
+            }
             kept.add(other)
-            if (kept.size >= 4) break
+            // 每个游戏最多留 6 份（对局页/关卡页/残局页等），避免无限增长。
+            if (kept.size >= MAX_PER_GAME * GameSource.entries.size) break
         }
         val arr = JSONArray()
         for (c in kept) arr.put(c.toJson())
         prefs.edit().putString(KEY, arr.toString()).apply()
     }
 
-    fun clear() {
-        prefs.edit().remove(KEY).apply()
+    /** 清掉某个游戏的定标；不传则清空全部。 */
+    fun clear(source: GameSource? = null) {
+        if (source == null) {
+            prefs.edit().remove(KEY).apply()
+            return
+        }
+        val remain = loadAll().filter { it.gameKey != source.key }
+        val arr = JSONArray()
+        for (c in remain) arr.put(c.toJson())
+        prefs.edit().putString(KEY, arr.toString()).apply()
     }
 
     private companion object {
         const val KEY = "calibrations"
+        const val MAX_PER_GAME = 6
     }
 }

@@ -16,6 +16,17 @@ data class Calibration(
     val bottom: Float,
     val imageWidth: Int = 0,
     val imageHeight: Int = 0,
+    /**
+     * 这份定标属于哪个游戏（[GameSource.key]）。
+     *
+     * 天天象棋与 JJ 的棋盘布局完全不同（JJ 上方有玩家头像与回合倒计时、
+     * 下方有操作栏，棋盘位置与两套模板都对不上），定标必须分开存，
+     * 否则切一次游戏就要重新标一次。
+     *
+     * 空字符串表示「老版本存下来的、还不知道属于哪个游戏」，
+     * 读取时按「哪个游戏都能用」处理，避免升级后旧定标直接失效。
+     */
+    val gameKey: String = "",
 ) {
     fun point(gridX: Int, gridY: Int, width: Int, height: Int): Pair<Float, Float> {
         val u = left + (right - left) * (gridX / 8f)
@@ -56,8 +67,12 @@ data class Calibration(
             t = cy - hh
             b = cy + hh
         }
-        return Calibration(l, r, t, b, imageWidth, imageHeight)
+        return Calibration(l, r, t, b, imageWidth, imageHeight, gameKey)
     }
+
+    /** 复制一份并标注归属游戏。保存前统一调用，避免各处漏传 gameKey。 */
+    fun withGame(source: GameSource): Calibration =
+        if (gameKey == source.key) this else copy(gameKey = source.key)
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("left", left.toDouble())
@@ -66,12 +81,14 @@ data class Calibration(
         put("bottom", bottom.toDouble())
         put("image_width", imageWidth)
         put("image_height", imageHeight)
+        put("game_key", gameKey)
     }
 
     companion object {
         fun fromCorners(
             width: Int, height: Int,
             tlX: Float, tlY: Float, brX: Float, brY: Float,
+            gameKey: String = "",
         ): Calibration {
             require(brX > tlX && brY > tlY) { "右下角必须在左上角的右下方" }
             return Calibration(
@@ -81,6 +98,7 @@ data class Calibration(
                 bottom = brY / height,
                 imageWidth = width,
                 imageHeight = height,
+                gameKey = gameKey,
             )
         }
 
@@ -91,6 +109,8 @@ data class Calibration(
             bottom = obj.getDouble("bottom").toFloat(),
             imageWidth = obj.optInt("image_width", 0),
             imageHeight = obj.optInt("image_height", 0),
+            // 老版本没有这个字段：留空表示「未知归属」，仍然可用。
+            gameKey = obj.optString("game_key", ""),
         )
 
         /** 判断两份定标是否足够接近（用于去重保存）。 */

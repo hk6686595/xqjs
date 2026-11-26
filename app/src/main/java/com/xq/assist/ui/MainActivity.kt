@@ -17,6 +17,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.xq.assist.capture.CalibrationStore
 import com.xq.assist.capture.GameSource
 import com.xq.assist.capture.TemplateSet
 import com.xq.assist.core.Board
@@ -305,9 +306,16 @@ class MainActivity : Activity() {
         // 却不知道还差一步系统设置。
         btnAutoHide.text = "自动收起 " + if (ForegroundWatch.hasUsageAccess(this)) "开" else "（去授权）"
         // 模板缺失的来源标出「缺模板」，避免用户切过去后一头雾水。
+        // 模板与定标都是**按游戏分开**的，缺哪个就在按钮上标出来，
+        // 免得用户切过去点「分」才发现要重新弄。
         val hasTemplates = TemplateSet.available(assets, settings.gameSource)
-        btnGameSource.text = "识别 " + settings.gameSource.label +
-            if (hasTemplates) "" else "（缺模板）"
+        val hasCalibration = CalibrationStore(this)
+            .loadForGame(settings.gameSource).isNotEmpty()
+        btnGameSource.text = "识别 " + settings.gameSource.label + when {
+            !hasTemplates -> "（缺模板）"
+            !hasCalibration -> "（缺定标）"
+            else -> ""
+        }
         // 皮卡鱼缺权重时在按钮上直接标出来，避免用户切过去点「分」才发现。
         btnEngineKind.text = "引擎 " + settings.engineKind.label +
             when {
@@ -415,9 +423,13 @@ class MainActivity : Activity() {
 
                 val move = result.bestMove
                 val notation = if (move != null) Notation.notate(board, move) else "—"
+                // 先取到局部变量：EngineOutcome 的字段是跨模块 public 属性，
+                // Kotlin 不允许对它们做智能转换。
+                val mate = result.mateIn
+                val cp = result.scoreCp
                 val score = when {
-                    result.mateIn != null -> "杀 ${abs(result.mateIn)} 步"
-                    result.scoreCp != null -> String.format("%+.2f", result.scoreCp / 100.0)
+                    mate != null -> "杀 ${abs(mate)} 步"
+                    cp != null -> String.format("%+.2f", cp / 100.0)
                     else -> "—"
                 }
 

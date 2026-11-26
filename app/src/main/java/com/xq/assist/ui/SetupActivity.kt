@@ -241,16 +241,19 @@ class SetupActivity : Activity() {
                     status.text = "自动微调失败：${error ?: "未知原因"}；保留你点的两点，可直接保存"
                     return@runOnUiThread
                 }
-                if (r.reason == null) {
+                // 先取到局部变量：r.reason 是跨模块的 public 属性，
+                // Kotlin 不允许对它做智能转换（编译器会报 Smart cast impossible）。
+                val reason = r.reason
+                if (reason == null) {
                     view.applyCalibration(r.calibration)
                     status.text = "自动微调完成，网格已对齐；点「保存定标」"
-                } else if (r.reason.startsWith("已取消")) {
+                } else if (reason.startsWith("已取消")) {
                     status.text = "已取消自动微调；当前网格保持不变，可直接保存"
                 } else {
                     // 精修未达标时**绝对不能**改网格：它会收敛到「整体错一行」
                     // 的候选（棋子还在、但都标错行，红帅/黑将随之消失），
                     // 应用后就会表现成「红方死局」。
-                    status.text = "自动微调未达标（${r.reason}），保留你点的两点；" +
+                    status.text = "自动微调未达标（$reason），保留你点的两点；" +
                         "可直接保存，或重选两点再试"
                 }
             }
@@ -266,8 +269,11 @@ class SetupActivity : Activity() {
         // 保存即定稿：作废还在跑的自动微调
         pickGeneration++
         ui.removeCallbacks(tick)
-        CalibrationStore(this).save(cal)
-        status.text = "定标已保存"
+        // 定标要绑定到当前选中的游戏：两套棋盘位置不同，各自记一份，
+        // 切游戏就不用重新标了。
+        val source = SettingsStore.load(this).gameSource
+        CalibrationStore(this).save(cal.withGame(source))
+        status.text = "定标已保存（${source.label}）"
         finish()
     }
 }

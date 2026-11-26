@@ -600,8 +600,9 @@ class OverlayService : Service() {
             return
         }
 
+        // 只取**当前游戏**的定标：两套棋盘位置不同，混用等于没定标。
         val candidates = CalibrationStore(this)
-            .candidatesFor(capture.captureWidth, capture.captureHeight)
+            .candidatesFor(settings.gameSource, capture.captureWidth, capture.captureHeight)
         if (candidates.isEmpty()) {
             Log.w(TAG, "no calibration for ${capture.captureWidth}x${capture.captureHeight}")
             toast("请先在主界面「定标」")
@@ -755,7 +756,10 @@ class OverlayService : Service() {
                     }
                     if (refined != null && refined.reason == null) {
                         usedCalibration = refined.calibration
-                        CalibrationStore(this).save(usedCalibration)
+                        // 精修结果属于当前选中的游戏，带上归属再存。
+                        CalibrationStore(this).save(
+                            usedCalibration.withGame(settings.gameSource),
+                        )
                         recognition = settings.gameSource.recognize(
                             frame,
                             usedCalibration,
@@ -1122,7 +1126,11 @@ class OverlayService : Service() {
             it.imageWidth == capture.captureWidth &&
                 it.imageHeight == capture.captureHeight
         } ?: CalibrationStore(this)
-            .loadFor(capture.captureWidth, capture.captureHeight) ?: run {
+            .candidatesFor(
+                settings.gameSource,
+                capture.captureWidth,
+                capture.captureHeight,
+            ).firstOrNull() ?: run {
             toast("请先在主界面「定标」")
             return
         }
@@ -1155,7 +1163,8 @@ class OverlayService : Service() {
 
     private fun saveEditMode() {
         workingCal?.let {
-            CalibrationStore(this).save(it)
+            // 手工微调的结果绑定到当前游戏，切游戏后仍能各自记住。
+            CalibrationStore(this).save(it.withGame(settings.gameSource))
             lastCalibration = it
         }
         exitEditMode()
