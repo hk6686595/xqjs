@@ -1,11 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!--
+        「使用情况访问」：悬浮层靠它判断游戏是否在前台，从而自动收起/恢复。
+        必须在这里声明，否则本应用根本不会出现在系统的「使用情况访问」列表里，
+        用户无从授权。它是 signature|privileged 级别的权限，无法用
+        requestPermissions 申请，只能由用户在该设置页手动打开，所以这里用
+        tools:ignore 压掉 ProtectedPermissions 告警。
+    -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <application
         android:allowBackup="true"

@@ -59,6 +59,7 @@ class MainActivity : Activity() {
     private lateinit var btnDiagnostics: Button
     private lateinit var btnCellLabels: Button
     private lateinit var btnGameSource: Button
+    private lateinit var btnAutoHide: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -123,7 +124,7 @@ class MainActivity : Activity() {
             text = "悬浮提示"
             setOnClickListener { toggleOverlay() }
         }
-        val btnAutoHide = Button(this).apply {
+        btnAutoHide = Button(this).apply {
             text = "自动收起"
             setOnClickListener { openUsageAccess() }
         }
@@ -267,6 +268,9 @@ class MainActivity : Activity() {
         btnForcedSide.text = "轮走 ${AnalysisSettings.sideLabel(settings.forcedSideToMove)}"
         btnCellLabels.text = "标注 ${if (settings.showCellLabels) "开" else "关"}"
         btnDiagnostics.text = "诊断帧 ${if (settings.saveDiagnosticFrame) "开" else "关"}"
+        // 直接显示授权状态：未授权时按钮本身就是「去授权」，避免用户反复点
+        // 却不知道还差一步系统设置。
+        btnAutoHide.text = "自动收起 " + if (ForegroundWatch.hasUsageAccess(this)) "开" else "（去授权）"
         // 模板缺失的来源标出「缺模板」，避免用户切过去后一头雾水。
         val hasTemplates = TemplateSet.available(assets, settings.gameSource)
         btnGameSource.text = "识别 " + settings.gameSource.label +
@@ -423,7 +427,7 @@ class MainActivity : Activity() {
         if (action == OverlayService.ACTION_SHOW) {
             // 悬浮层会随「游戏是否在前台」自动收起/恢复，这个判断要靠
             // 「使用情况访问」权限。没授权时功能仍然可用，只是不会自动收起。
-            status.text = if (ForegroundWatch.canDetectForeground(this)) {
+            status.text = if (ForegroundWatch.hasUsageAccess(this)) {
                 "悬浮提示已开启：点屏幕右侧圆形「分」按钮分析（切出游戏会自动收起）"
             } else {
                 "悬浮提示已开启：点「分」按钮分析\n" +
@@ -436,13 +440,28 @@ class MainActivity : Activity() {
 
     /** 引导用户授予「使用情况访问」权限，悬浮层才能感知游戏是否在前台。 */
     private fun openUsageAccess() {
-        val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
-        try {
-            startActivity(intent)
-            status.text = "请找到「天天象棋助手」并允许「使用情况访问」，返回后即可生效"
-        } catch (t: Throwable) {
-            status.text = "无法打开使用情况访问设置：${t.message}"
+        if (ForegroundWatch.hasUsageAccess(this)) {
+            status.text = "「使用情况访问」已授权：切出游戏会自动收起悬浮层"
+            return
         }
+        // 优先带 package 定位到本应用那一项（部分 ROM 支持），
+        // 不支持时再退回整个列表；应用能出现在列表里靠的是
+        // AndroidManifest 里的 PACKAGE_USAGE_STATS 声明。
+        val uri = Uri.parse("package:$packageName")
+        val candidates = listOf(
+            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, uri),
+            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
+        )
+        for (intent in candidates) {
+            try {
+                startActivity(intent)
+                status.text = "请在列表里找到「天天象棋助手」并打开「使用情况访问」，返回即生效"
+                return
+            } catch (t: Throwable) {
+                // 试下一个
+            }
+        }
+        status.text = "无法打开使用情况访问设置，请在系统设置里手动搜索「使用情况访问」"
     }
 
     private fun grabOnce() {
