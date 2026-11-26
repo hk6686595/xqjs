@@ -3,8 +3,8 @@
 在手机上独立运行：`MediaProjection` 抓象棋画面 → 本地识别 → 引擎算招 →
 悬浮层画箭头。不依赖电脑，也不注入游戏进程。
 
-支持天天象棋与 JJ 象棋两套棋盘；引擎可选**皮卡鱼**（NNUE，最强）或
-**象眼**（JNI，零启动延迟）。
+支持天天象棋与 JJ 象棋两套棋盘；引擎可选**皮卡鱼**（NNUE，最强）、
+**佳佳**（不用下权重，棋力中上）或**象眼**（JNI，零启动延迟）。
 
 ## 目录
 
@@ -166,19 +166,34 @@ python tools\make_templates.py --shot jj-opening.jpg --corners 70,665,1007,1685 
 > gradle :app:assembleDebug
 > ```
 
-## 两个引擎
+## 三个引擎
 
 | 引擎 | 协议 | 运行方式 | 权重 | 特点 |
 |---|---|---|---|---|
 | **皮卡鱼** Pikafish | UCI | 子进程 `libpikafish.so` | 需下载 48MB NNUE | 棋力最强，首次启动慢 |
+| **佳佳** NewGG 2018 | UCI | 子进程 `libnewgg.so` | 无 | 棋力中上，不用下权重 |
 | **象眼** ElephantEye 3.31 | JNI | `libeleeye*.so` 静态链入 | 无 | 零启动延迟、内存 4MB，棋力中等 |
 
-主界面「引擎」按钮切换，设置在下次分析时生效。
+主界面「引擎」按钮循环切换（皮卡鱼 → 佳佳 → 象眼），设置在下次分析时生效。
+引擎不可用时按钮会直接标出来：「（缺权重）」或「（本机不可用）」。
 
-**为什么象眼走 JNI 而皮卡鱼走子进程**：Android 10+ 的 SELinux 只允许从
-`nativeLibraryDir` exec，所以皮卡鱼只能打包成 `lib*.so` 再当可执行文件跑；
+**为什么象眼走 JNI 而另两个走子进程**：Android 10+ 的 SELinux 只允许从
+`nativeLibraryDir` exec，所以 UCI 引擎只能打包成 `lib*.so` 再当可执行文件跑；
 象眼是传统 C++ 内核，用 `-DCCHESS_A3800` 编译成「嵌入式库」分支后可以直接
 JNI 调用，连进程都不用起。
+
+**佳佳只提供 arm64**：参考项目也没有构建 x86_64 版本。所以在模拟器上它显示
+「本机不可用」，改用象眼即可（象眼两个 ABI 都有）。
+
+> 佳佳的二进制**不入库**（上游仓库无 LICENSE，参考项目同样不分发）。
+> 本地构建或从已有工程复制：
+>
+> ```powershell
+> Copy-Item "<参考工程>\app\src\main\jniLibs\arm64-v8a\libnewgg.so" `
+>     -Destination app\src\main\jniLibs\arm64-v8a\libnewgg.so
+> ```
+>
+> 构建方法见参考项目 `docs/engines.md` 第 4 节与 `tools/build-newgg.ps1`。
 
 **象眼的两个限制**（都已在代码里处理）：
 

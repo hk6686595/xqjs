@@ -32,7 +32,6 @@ import com.xq.assist.core.Rules
 import com.xq.assist.engine.AnalysisSettings
 import com.xq.assist.engine.EngineHolder
 import com.xq.assist.engine.EngineProgress
-import com.xq.assist.engine.NnueAssets
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.engine.Uci
 import com.xq.assist.service.ScreenCaptureService
@@ -551,10 +550,17 @@ class OverlayService : Service() {
                 } else {
                     error = "缺少「${settings.gameSource.label}」的棋子模板"
                 }
-                if (NnueAssets.isReady(this)) {
+                // 引擎可用性按类型判断：象眼/佳佳不需要 NNUE 权重。
+                if (EngineHolder.isAvailable(this, settings.engineKind)) {
                     EngineHolder.warmUp(this, settings)
                 } else {
-                    error = "缺少 NNUE 权重，请先在主界面「下载权重」"
+                    error = when {
+                        settings.engineKind.needsNnue ->
+                            "缺少 NNUE 权重，请先在主界面「下载权重」"
+                        else ->
+                            "「${settings.engineKind.label}」在当前设备不可用" +
+                                "（仅提供 arm64 版本，模拟器请用象眼）"
+                    }
                 }
             } catch (t: Throwable) {
                 error = "预热失败：${t.message}"
@@ -608,8 +614,17 @@ class OverlayService : Service() {
             toast("请先在主界面「定标」")
             return
         }
-        if (!NnueAssets.isReady(this)) {
-            toast(warmUpError ?: "请先在主界面「下载权重」")
+        // 按引擎分别检查可用性：象眼不需要权重；佳佳只有 arm64 版本，
+        // 模拟器（x86_64）上文件不存在，必须提前拒绝而不是让引擎启动失败。
+        if (!EngineHolder.isAvailable(this, settings.engineKind)) {
+            toast(
+                when {
+                    settings.engineKind.needsNnue -> warmUpError ?: "请先在主界面「下载权重」"
+                    settings.engineKind.key == "eleeye" -> "象眼原生库加载失败（ABI 不支持）"
+                    else -> "「${settings.engineKind.label}」在当前设备不可用" +
+                        "（仅提供 arm64 版本，模拟器请用象眼）"
+                },
+            )
             return
         }
 

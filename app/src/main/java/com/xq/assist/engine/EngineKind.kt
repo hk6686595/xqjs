@@ -3,23 +3,26 @@ package com.xq.assist.engine
 /**
  * 支持的引擎清单。
  *
- * 只有两个是真能跑的：
- * - **皮卡鱼 Pikafish**：NNUE，棋力最强，需下载 48MB 权重；
- * - **象眼 ElephantEye 3.31**：传统搜索，JNI 直接调用，零启动延迟、内存小。
+ * | 引擎 | 棋力 | 启动 | 内存 | 权重 |
+ * |---|---|---|---|---|
+ * | 皮卡鱼 | 最强 | 慢（进程 + 48MB NNUE 加载） | 大 | 需下载 |
+ * | 佳佳 NewGG 2018 | 中上 | 中（进程，无权重） | 小 | 无 |
+ * | 象眼 3.31 | 中等 | 最快（JNI，无进程） | 最小（4MB） | 无 |
  *
- * 佳佳 NewGG 虽然在参考项目里已构建（libnewgg.so，2MB），但它采样自 2018 年
- * 的评估函数，棋力明显弱于象眼，且仓库**没有 LICENSE**（参考项目也只是记录
- * 接入方式、不分发二进制）。所以这里不放进去——两个引擎已经够覆盖
- * 「最强」与「最快」两种需求。
+ * 三个引擎覆盖三种取舍：棋力 / 不下载权重 / 零启动延迟。
+ * 旋风是商业闭源、官方只有 Windows x64，Android 上无可用版本，故不列入。
  */
 enum class EngineKind(
     val key: String,
     val label: String,
     /** 是否需要 NNUE 权重文件。 */
     val needsNnue: Boolean,
+    /** 二进制文件名（在 `nativeLibraryDir` 下）；JNI 引擎为 null。 */
+    val binaryName: String?,
 ) {
-    PIKAFISH("pikafish", "皮卡鱼", needsNnue = true),
-    ELEEYE("eleeye", "象眼", needsNnue = false),
+    PIKAFISH("pikafish", "皮卡鱼", needsNnue = true, binaryName = "libpikafish.so"),
+    NEWGG("newgg", "佳佳", needsNnue = false, binaryName = "libnewgg.so"),
+    ELEEYE("eleeye", "象眼", needsNnue = false, binaryName = null),
     ;
 
     companion object {

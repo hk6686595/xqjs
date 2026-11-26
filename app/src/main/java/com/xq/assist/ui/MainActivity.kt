@@ -316,13 +316,13 @@ class MainActivity : Activity() {
             !hasCalibration -> "（缺定标）"
             else -> ""
         }
-        // 皮卡鱼缺权重时在按钮上直接标出来，避免用户切过去点「分」才发现。
-        btnEngineKind.text = "引擎 " + settings.engineKind.label +
-            when {
-                !settings.engineKind.needsNnue -> ""
-                NnueAssets.isReady(this) -> ""
-                else -> "（缺权重）"
-            }
+        // 引擎不可用时直接标在按钮上（皮卡鱼缺权重 / 佳佳在模拟器上没有
+        // arm64 二进制），免得切过去点「分」才发现。
+        btnEngineKind.text = "引擎 " + settings.engineKind.label + when {
+            EngineHolder.isAvailable(this, settings.engineKind) -> ""
+            settings.engineKind.needsNnue -> "（缺权重）"
+            else -> "（本机不可用）"
+        }
     }
 
     private fun settingsSummary(): String = buildString {
@@ -400,17 +400,16 @@ class MainActivity : Activity() {
     }
 
     private fun engineSelfTest() {
-        // 象眼走 JNI，不需要 NNUE 权重；只有皮卡鱼要检查。
-        if (settings.engineKind.needsNnue && !NnueAssets.isReady(this)) {
-            status.text = "缺少 NNUE 权重，请先点「下载权重」（或把引擎切到象眼）"
-            return
-        }
-        if (settings.engineKind == EngineKind.PIKAFISH) {
-            val binary = NnueAssets.engineBinary(this)
-            if (!binary.isFile) {
-                status.text = "安装包里缺少引擎：${binary.absolutePath}"
-                return
+        // 可用性按引擎区分：象眼/佳佳不需要 NNUE 权重。
+        if (!EngineHolder.isAvailable(this, settings.engineKind)) {
+            status.text = when {
+                settings.engineKind.needsNnue ->
+                    "缺少 NNUE 权重，请先点「下载权重」（或把引擎切到佳佳/象眼）"
+                else ->
+                    "「${settings.engineKind.label}」在当前设备不可用" +
+                        "（仅提供 arm64 版本，模拟器请用象眼）"
             }
+            return
         }
 
         status.text = "引擎启动中（加载权重约 1–3 秒）…"

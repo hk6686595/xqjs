@@ -9,8 +9,11 @@ captures/
 # NDK/CMake 的构建中间目录
 .cxx/
 
-# 引擎与权重（体积大，单独下载，见 README）
+# 引擎与权重（体积大，单独下载/构建，见 README）
 app/src/main/jniLibs/**/libpikafish.so
+# 佳佳 NewGG：上游仓库无 LICENSE，参考项目也不分发二进制。
+# 从本机已有的构建复制进来即可（见 README「接入佳佳」）。
+app/src/main/jniLibs/**/libnewgg.so
 *.nnue
 
 # 第三方 APK（只用于取素材，不入库）
