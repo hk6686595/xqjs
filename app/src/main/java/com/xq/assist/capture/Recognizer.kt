@@ -31,6 +31,21 @@ object Recognizer {
     private const val EMPTY_DARK_RATIO_MAX = 0.08f
     private const val OCR_RESCUE_MIN_CONF = 0.70f
     private const val WEAK_MATCH_CONF = 0.20f
+
+    /**
+     * 低于此置信度时，在同一格内尝试「平移取样窗」重算一次。
+     *
+     * 取 0.55，与界面标橙色的阈值一致：用户能察觉到的低置信才值得多花时间，
+     * 而正常帧里这种格子通常为 0（实测满盘 32 子时一次都不触发）。
+     */
+    private const val LOW_CONF_RETRY = 0.55f
+
+    /** 重试时的取样窗平移量（像素）。±1 覆盖亚像素误差，±2 兜住 1.5px 的情况。 */
+    private val RETRY_SHIFTS = arrayOf(
+        1 to 0, -1 to 0, 0 to 1, 0 to -1,
+        1 to 1, -1 to -1, 1 to -1, -1 to 1,
+        2 to 0, -2 to 0, 0 to 2, 0 to -2,
+    )
     private const val MAX_PIECES = 32
     private const val MAX_PIECES_TOLERANCE = 4
     private const val ILLEGAL_DROP_CONF = 0.80f
@@ -156,8 +171,7 @@ object Recognizer {
                     cells.add(CellGuess(x, y, Pieces.EMPTY, emptyConfidence(sample.darkRatio, emptyDarkRatioMax)))
                     continue
                 }
-                val patch = toPatch(sample)
-                if (patch == null) {
+                if (toPatch(sample) == null) {
                     cells.add(CellGuess(x, y, Pieces.EMPTY, 0f))
                     continue
                 }
@@ -168,34 +182,30 @@ object Recognizer {
                 var alignmentConf = 0f
                 var sampleWarm = 0f
                 if (templates.pieceCount > 0) {
-                    // NCC 与 OCR 各只算一次：这里算出的完整得分图同时供
-                    // bestMatch、概率融合和对齐置信度使用。
-                    val (nccPieces, nccTypes) = templates.scoreAll(patch)
-                    val match = templates.bestMatch(
-                        patch, allowWeak = true, pieceScores = nccPieces,
+                    var r = classifyCell(
+                        bitmap, cx, cy, radius, sample, templates, usePieceNet,
                     )
-                    val (glyph, ocrTypes) = templates.glyphOcr.readWithScores(patch)
-                    val warmth = redness(sample)
-                    val hasSide = abs(warmth) >= SIDE_COLOR_MIN
-
-                    // 定标对齐置信度始终走 NCC + 笔画 OCR，不受 NN 影响。
-                    // NN 在偏 5px 的网格上仍可能给高 softmax，不能拿来判对齐。
-                    val classic = classicCombine(
-                        match.piece, match.confidence, match.second, glyph, hasSide,
-                    )
-                    alignmentConf = classic.confidence
-
-                    val probs = if (usePieceNet) templates.net?.predictProbabilities(patch) else null
-                    val fused = if (probs != null) {
-                        fuseDistributions(probs, nccTypes, ocrTypes, templates.net)
-                    } else {
-                        null
+                    // 低置信时在**同一格**内尝试把取样窗平移 ±1px 重算，取最好的一次。
+                    //
+                    // 为什么需要：象/将这类字形的笔画离棋子边缘更近，网格只要有
+                    // 1px 纵向偏差，NCC 就会从 0.97 掉到 0.44，而车/马/士仍是
+                    // 0.97——用户看到的就是「同一行里只有象和将置信度低」。
+                    // 实测 opening.png 偏移 (0,1)px 时低置信格从 2 个降到 0，
+                    // 且只重试这 2 格（多耗 0.16s），正常帧完全没有额外开销。
+                    //
+                    // 注意：**不会**把棋子挪到相邻格，只是让比对对亚像素误差更宽容，
+                    // 所以不存在「把邻格的棋子认成自己的」风险。
+                    if (r.confidence < LOW_CONF_RETRY) {
+                        val better = retryCellWithShifts(
+                            bitmap, cx, cy, radius, templates, usePieceNet, r.confidence,
+                        )
+                        if (better != null) r = better
                     }
-                    val merged = fused ?: classic
-                    piece = merged.piece
-                    conf = merged.confidence
-                    second = merged.second
-                    sampleWarm = warmth
+                    piece = r.piece
+                    conf = r.confidence
+                    second = r.second
+                    alignmentConf = r.alignment
+                    sampleWarm = r.warm
                 }
 
                 cells.add(CellGuess(x, y, piece, conf, second, alignmentConf, sampleWarm))
@@ -330,6 +340,100 @@ object Recognizer {
     }
 
     // ---------------------------------------------------------------- 取样
+
+    /** 单格分类结果（内部分类用，避免多次回传一堆字段）。 */
+    private class CellClass(
+        val piece: Int,
+        val confidence: Float,
+        val second: Int,
+        val alignment: Float,
+        val warm: Float,
+    )
+
+    /**
+     * 对一个已确认「非空」的格子做兵种分类。
+     *
+     * 抽出成函数是为了让 [retryCellWithShifts] 能复用完全相同的判断链，
+     * 否则重试路径很容易和主路径不一致（历史上就踩过：精修/定标用另一套
+     * 判空规则，选出的网格和实际识别对不上）。
+     */
+    private fun classifyCell(
+        bitmap: Bitmap,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        sample: Sample,
+        templates: TemplateSet,
+        usePieceNet: Boolean,
+    ): CellClass {
+        val patch = toPatch(sample) ?: return CellClass(Pieces.EMPTY, 0f, Pieces.EMPTY, 0f, 0f)
+
+        // NCC 与 OCR 各只算一次：算出的完整得分图同时供 bestMatch、
+        // 概率融合和对齐置信度使用。
+        val (nccPieces, nccTypes) = templates.scoreAll(patch)
+        val match = templates.bestMatch(patch, allowWeak = true, pieceScores = nccPieces)
+        val (glyph, ocrTypes) = templates.glyphOcr.readWithScores(patch)
+        val warmth = redness(sample)
+        val hasSide = abs(warmth) >= SIDE_COLOR_MIN
+
+        // 定标对齐置信度始终走 NCC + 笔画 OCR，不受 NN 影响。
+        // NN 在偏 5px 的网格上仍可能给高 softmax，不能拿来判对齐。
+        val classic = classicCombine(
+            match.piece, match.confidence, match.second, glyph, hasSide,
+        )
+
+        val probs = if (usePieceNet) templates.net?.predictProbabilities(patch) else null
+        val fused = if (probs != null) {
+            fuseDistributions(probs, nccTypes, ocrTypes, templates.net)
+        } else {
+            null
+        }
+        val merged = fused ?: classic
+        return CellClass(
+            piece = merged.piece,
+            confidence = merged.confidence,
+            second = merged.second,
+            alignment = classic.confidence,
+            warm = warmth,
+        )
+    }
+
+    /**
+     * 低置信格重试：在**同一格**内把取样窗平移几个像素，取置信度最高的一次。
+     *
+     * 这不改变「哪一格的棋子归哪一格」，只是让模板比对对网格的亚像素误差
+     * 更宽容。典型场景：网格纵向偏 1px 时，象/将的 NCC 会从 0.97 掉到 0.44，
+     * 而车/马/士仍接近 1.0——用户看到「同一行里只有象和将置信度低」。
+     *
+     * @param baseline 主路径已算出的置信度；重试结果不如它时返回 null。
+     */
+    private fun retryCellWithShifts(
+        bitmap: Bitmap,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        templates: TemplateSet,
+        usePieceNet: Boolean,
+        baseline: Float,
+    ): CellClass? {
+        val w = bitmap.width
+        val h = bitmap.height
+        var best: CellClass? = null
+        for ((dx, dy) in RETRY_SHIFTS) {
+            val sx = cx + dx
+            val sy = cy + dy
+            // 取样窗必须完整落在图内，否则边缘格会取到黑边、分数虚高。
+            if (sx - radius < 0 || sy - radius < 0 ||
+                sx + radius > w || sy + radius > h
+            ) {
+                continue
+            }
+            val sample = sample(bitmap, sx, sy, radius) ?: continue
+            val r = classifyCell(bitmap, sx, sy, radius, sample, templates, usePieceNet)
+            if (best == null || r.confidence > best.confidence) best = r
+        }
+        return if (best != null && best.confidence > baseline) best else null
+    }
 
     private fun sample(
         bitmap: Bitmap, cx: Float, cy: Float, radius: Float,
