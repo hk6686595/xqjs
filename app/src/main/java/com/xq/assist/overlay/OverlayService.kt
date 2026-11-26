@@ -395,18 +395,16 @@ class OverlayService : Service() {
             Log.i(
                 TAG,
                 "foreground=$nowPkg learned=${learnedPackage()} " +
-                    "builtin=${settings.gameSource.packageName}",
+                    "builtin=${settings.gameSource.packageNames}",
             )
             lastForegroundPkg = nowPkg
         }
         // 自己：保持显示，别让用户在自己界面里看不到按钮。
         if (nowPkg == packageName) return true
-        val targets = buildList {
-            learnedPackage()?.let { add(it) }
-            add(settings.gameSource.packageName)
-        }
-        val onGame = targets.any { nowPkg == it || nowPkg.startsWith("$it.") }
-        return onGame
+        // 内置清单（含各渠道包）命中即算在游戏里。
+        if (settings.gameSource.matchesPackage(nowPkg)) return true
+        // 再认一次运行时学到的包名。
+        return learnedPackage()?.let { nowPkg == it || nowPkg.startsWith("$it.") } ?: false
     }
 
     /**

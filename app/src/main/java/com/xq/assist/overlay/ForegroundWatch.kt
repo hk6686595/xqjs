@@ -122,16 +122,4 @@ object ForegroundWatch {
     /** 本应用是否在前台（用户正看着设置界面）。 */
     fun isSelfForeground(context: Context): Boolean =
         foregroundPackage(context) == context.packageName
-
-    /**
-     * 目标游戏是否在前台；无法判断时返回 null。
-     *
-     * [gamePackages] 用前缀匹配，这样 `cn.jj.chess` 能同时命中
-     * `cn.jj.chess.nearme.gamecenter` 这类渠道包。
-     */
-    fun isGameForeground(context: Context, gamePackages: List<String>): Boolean? {
-        if (gamePackages.isEmpty()) return null
-        val pkg = foregroundPackage(context) ?: return null
-        return gamePackages.any { pkg == it || pkg.startsWith("$it.") }
-    }
 }

@@ -469,17 +469,15 @@ class MainActivity : Activity() {
             // 包名匹配是否正确（切换游戏后回来点一次即可对照）。
             val now = ForegroundWatch.foregroundPackage(this)
             val learned = SettingsStore.loadLearnedPackage(this, settings.gameSource)
-            val targets = buildList {
-                learned?.let { add(it) }
-                add(settings.gameSource.packageName)
-            }
-            val matched = now != null && targets.any { now == it || now.startsWith("$it.") }
+            val matched = settings.gameSource.matchesPackage(now) ||
+                (learned != null && now != null &&
+                    (now == learned || now.startsWith("$learned.")))
             status.text = buildString {
                 append("「使用情况访问」已授权\n")
                 append("当前前台：${now ?: "读取不到"}\n")
                 append("识别目标：${settings.gameSource.label}\n")
-                append("  内置包名 ${settings.gameSource.packageName}")
-                if (learned != null) append("\n  已学习  $learned") else append("\n  已学习  （还没记录）")
+                append("  内置包名：${settings.gameSource.packageNames.joinToString(" / ")}")
+                if (learned != null) append("\n  已学习：$learned") else append("\n  已学习：（还没记录）")
                 append("\n")
                 append(
                     when {

@@ -19,14 +19,19 @@ enum class GameSource(
     /** assets 下的模板目录。 */
     val templateDir: String,
     /**
-     * 该游戏对应的应用包名。
+     * 该游戏的已知应用包名（前缀匹配，可覆盖各渠道包）。
      *
      * 用于判断游戏是否在前台：不在前台就收起悬浮层，回到游戏再自动显示。
-     * JJ 是渠道包，`cn.jj.chess` 是主包、`cn.jj.chess.nearme.gamecenter`
-     * 是 OPPO 商店包（本机实测安装的是后者）；判断时用前缀匹配，
-     * 两个都能覆盖。
+     *
+     * 列表里放**实测确认过**的包名，不要凭猜测填：填错的表现是「切出游戏
+     * 会收起，切回游戏却再也不显示」——因为切回来时包名不在列表里，仍被判
+     * 成「不在游戏」继续收起。曾经把天天象棋写成 `com.tencent.tmgp.chess`，
+     * 实际是 `com.tencent.qqgame.xq`，就是这么翻车的。
+     *
+     * 除了这里的清单，运行时还会用「成功识别出棋盘那一刻的前台包名」自动
+     * 学习（见 OverlayService.confirmLearnedPackage），两条路互为兜底。
      */
-    val packageName: String,
+    val packageNames: List<String>,
     /**
      * 判空门槛：取样框内「暗像素占比」低于此值即认为该交叉点没有棋子。
      *
@@ -81,7 +86,9 @@ enum class GameSource(
         key = "tiantian",
         label = "天天象棋",
         templateDir = "templates",
-        packageName = "com.tencent.tmgp.chess",
+        // com.tencent.qqgame.xq 是实测确认的包名（2026-11 真机）；
+        // 另一个是常见的腾讯手游包名前缀，留着做兜底。
+        packageNames = listOf("com.tencent.qqgame.xq", "com.tencent.tmgp.chess"),
         emptyDarkRatioMax = 0.08f,
         sampleRadius = 0.34f,
         usePieceNet = true,
@@ -99,7 +106,9 @@ enum class GameSource(
         key = "jj",
         label = "JJ象棋",
         templateDir = "templates_jj",
-        packageName = "cn.jj.chess",
+        // cn.jj.chess 是主包（前缀匹配可覆盖各渠道包）；
+        // nearme.gamecenter 是 OPPO 商店包，实测确认过。
+        packageNames = listOf("cn.jj.chess"),
         emptyDarkRatioMax = 0.17f,
         sampleRadius = 0.36f,
         usePieceNet = false,
@@ -120,7 +129,21 @@ enum class GameSource(
     }
 
     /**
-     * 按本来源的参数识别整盘。
+     * [pkg] 是否是本游戏（含各渠道包、应用分身）。
+     *
+     * 匹配规则：
+     * - 相等或「前缀 + 点」：`cn.jj.chess` 命中 `cn.jj.chess.nearme.gamecenter`，
+     *   但不会误命中 `cn.jj.chesshelper`。
+     * - 冒号后缀：应用分身/双开的前台包名会带 `:sandbox`、`:xxx` 这类进程后缀
+     *   （如 `com.tencent.qqgame.xq:sandbox`），先切掉冒号后面的部分再比。
+     */
+    fun matchesPackage(pkg: String?): Boolean {
+        if (pkg.isNullOrEmpty()) return false
+        val base = pkg.substringBefore(':')
+        return packageNames.any { base == it || base.startsWith("$it.") }
+    }
+
+    /** 按本来源的参数识别整盘。
      *
      * 所有识别入口都必须走这里：判空门槛、取样半径、是否用 MLP、木盘判据
      * 是四个强耦合的参数，散在各处调用很容易漏传，漏一个就会让精修选出的
