@@ -24,6 +24,16 @@ data class AnalysisSettings(
     val showCellLabels: Boolean = true,
     /** 当前识别的游戏；决定加载哪一套棋子模板。 */
     val gameSource: GameSource = GameSource.TIAN_TIAN,
+    /**
+     * 「自动收起」认可的前台包名，按 [GameSource.key] 分别记录。
+     *
+     * 为什么不直接用 GameSource.packageName：渠道包太多（OPPO/Huawei/小米/
+     * TapTap… 各不相同），写死的名字一旦对不上，现象就是「切出去会收起、
+     * 切回游戏再也不显示」——因为切回来时前台包名不在白名单里，被判成
+     * 「不在游戏」继续收起。所以改成**实测自动学习**：每次在主界面或
+     * 悬浮层成功分析时，把当时的前台包名记下来，之后就用它做判断。
+     */
+    val learnedGamePackages: Map<String, String> = emptyMap(),
 ) {
     fun effectiveThreads(): Int =
         if (threads > 0) threads.coerceIn(1, 8)
@@ -90,6 +100,27 @@ object SettingsStore {
     private const val KEY_DIAG_PNG = "save_diagnostic_png"
     private const val KEY_CELL_LABELS = "show_cell_labels"
     private const val KEY_GAME_SOURCE = "game_source"
+
+    /** 已学习到的前台包名，键是 GameSource.key。 */
+    fun loadLearnedPackage(context: Context, source: GameSource): String? {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return prefs.getString("learned_pkg_${source.key}", null)
+    }
+
+    /** 记录一次实测到的游戏包名（同一来源只保留最近一次）。 */
+    fun saveLearnedPackage(context: Context, source: GameSource, pkg: String) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getString("learned_pkg_${source.key}", null) == pkg) return
+        prefs.edit().putString("learned_pkg_${source.key}", pkg).apply()
+    }
+
+    /** 清掉学习结果（包名判断出错时用来复位）。 */
+    fun clearLearnedPackages(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val edit = prefs.edit()
+        for (source in GameSource.entries) edit.remove("learned_pkg_${source.key}")
+        edit.apply()
+    }
 
     fun load(context: Context): AnalysisSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

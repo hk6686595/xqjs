@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.ImageView
@@ -60,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var btnCellLabels: Button
     private lateinit var btnGameSource: Button
     private lateinit var btnAutoHide: Button
+    private lateinit var btnForgetPackages: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -127,6 +129,22 @@ class MainActivity : Activity() {
         btnAutoHide = Button(this).apply {
             text = "自动收起"
             setOnClickListener { openUsageAccess() }
+        }
+        btnForgetPackages = Button(this).apply {
+            text = "重新学习游戏包名"
+            visibility = View.GONE
+            setOnClickListener {
+                SettingsStore.clearLearnedPackages(this@MainActivity)
+                val now = ForegroundWatch.foregroundPackage(this@MainActivity)
+                if (now != null && now != packageName) {
+                    SettingsStore.saveLearnedPackage(
+                        this@MainActivity, settings.gameSource, now,
+                    )
+                    status.text = "已重新学习：${settings.gameSource.label} → $now"
+                } else {
+                    status.text = "已清除。请回到游戏里点一次「分」，助手会自动记住游戏包名"
+                }
+            }
         }
 
         val buttons = LinearLayout(this).apply {
@@ -216,6 +234,11 @@ class MainActivity : Activity() {
             addView(btnForcedSide)
             addView(btnDiagnostics)
         }
+        val settingsRow4 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(btnForgetPackages)
+        }
 
         preview = ImageView(this).apply {
             adjustViewBounds = true
@@ -233,6 +256,7 @@ class MainActivity : Activity() {
             addView(settingsRow)
             addView(settingsRow2)
             addView(settingsRow3)
+            addView(settingsRow4)
             addView(
                 preview,
                 LinearLayout.LayoutParams(
@@ -444,22 +468,32 @@ class MainActivity : Activity() {
             // 已授权时把当前识别结果直接显示出来：用户不用 adb 就能确认
             // 包名匹配是否正确（切换游戏后回来点一次即可对照）。
             val now = ForegroundWatch.foregroundPackage(this)
-            val targets = listOf(settings.gameSource.packageName)
+            val learned = SettingsStore.loadLearnedPackage(this, settings.gameSource)
+            val targets = buildList {
+                learned?.let { add(it) }
+                add(settings.gameSource.packageName)
+            }
             val matched = now != null && targets.any { now == it || now.startsWith("$it.") }
             status.text = buildString {
-                append("「使用情况访问」已授权，切出游戏会自动收起\n")
+                append("「使用情况访问」已授权\n")
                 append("当前前台：${now ?: "读取不到"}\n")
-                append("识别目标：${settings.gameSource.label}（${targets.first()}）\n")
+                append("识别目标：${settings.gameSource.label}\n")
+                append("  内置包名 ${settings.gameSource.packageName}")
+                if (learned != null) append("\n  已学习  $learned") else append("\n  已学习  （还没记录）")
+                append("\n")
                 append(
                     when {
-                        now == null -> "读不到前台应用；若切换游戏后一直如此，请重开本应用"
-                        matched -> "✓ 匹配，在游戏里会显示悬浮层"
+                        now == null -> "读取不到前台应用；请确认「使用情况访问」确实已打开"
+                        matched -> "✓ 匹配：在游戏里会显示悬浮层"
                         else -> "✗ 不匹配：当前前台不是所选游戏，悬浮层会被收起"
                     },
                 )
+                if (!matched) append("\n\n如果当前确实在游戏里，请点下方按钮重新学习")
             }
+            btnForgetPackages.visibility = View.VISIBLE
             return
         }
+        btnForgetPackages.visibility = View.GONE
         // 优先带 package 定位到本应用那一项（部分 ROM 支持），
         // 不支持时再退回整个列表；应用能出现在列表里靠的是
         // AndroidManifest 里的 PACKAGE_USAGE_STATS 声明。

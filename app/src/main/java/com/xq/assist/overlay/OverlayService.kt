@@ -123,6 +123,11 @@ class OverlayService : Service() {
     private var foregroundWatchRunning = false
     /** 上一次看到的前台包名，仅用于日志去重。 */
     private var lastForegroundPkg: String? = null
+    /** 已学习/缓存到的游戏包名，避免每个 tick 都读 SharedPreferences。 */
+    private var lastLearnedPackage: String? = null
+    /** 抓帧前记下的前台包名，识别确认是棋盘后才转正（见 confirmLearnedPackage）。 */
+    @Volatile
+    private var pendingLearnedPackage: String? = null
     private val foregroundHandler = Handler(Looper.getMainLooper())
 
     /** 悬浮层的屏幕宽度（显示时记录，拖拽时用来判断圆片放左边还是右边）。 */
@@ -174,7 +179,14 @@ class OverlayService : Service() {
                     // 悬浮层已经关掉，别留下一个空服务。
                     stopSelf()
                 } else {
+                    val previousSource = settings.gameSource
                     settings = SettingsStore.load(this)
+                    // 换了识别目标就要丢掉旧的包名缓存，否则会把 JJ 的包名
+                    // 当成天天象棋的来用。
+                    if (settings.gameSource != previousSource) {
+                        lastLearnedPackage = null
+                        lastForegroundPkg = null
+                    }
                     hintView?.showCellLabels = settings.showCellLabels
                     hintView?.invalidate()
                     sideChip?.text = sideChipText(settings.forcedSideToMove)
@@ -350,26 +362,8 @@ class OverlayService : Service() {
                     remountOverlayViews()
                 }
                 if (isShowing && !editing && !busy && overlayAttached) {
-                    val gamePkgs = listOf(settings.gameSource.packageName)
-                    // 一次查询同时得出「在游戏里」「在本应用里」两个结论，
-                    // 每个 tick 只读一次 UsageStats。
-                    val nowPkg = ForegroundWatch.foregroundPackage(this@OverlayService)
-                    if (nowPkg != lastForegroundPkg) {
-                        Log.i(TAG, "foreground=$nowPkg target=${gamePkgs.first()}")
-                        lastForegroundPkg = nowPkg
-                    }
-                    val selfPkg = packageName
-                    val onGame = nowPkg?.let { pkg ->
-                        gamePkgs.any { pkg == it || pkg.startsWith("$it.") }
-                    }
-                    val selfAhead = nowPkg == selfPkg
-                    when {
-                        // 明确在游戏里：显示（可能刚被收起来）。
-                        onGame == true -> setOverlayVisible(true)
-                        // 明确不在游戏、也不是本应用：收起，但服务与缓存都保留。
-                        onGame == false && !selfAhead -> setOverlayVisible(false)
-                        // nowPkg == null：判不了，保持现状。
-                    }
+                    val decision = decideOverlayVisibility()
+                    if (decision != null) setOverlayVisible(decision)
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "foreground tick failed", t)
@@ -379,6 +373,68 @@ class OverlayService : Service() {
                 }
             }
         }
+    }
+
+    /**
+     * 决定悬浮层该不该显示；返回 null 表示「无法判断，保持现状」。
+     *
+     * 判据按可靠性从高到低：
+     *
+     * 1. 前台是**本应用** → 不收起（用户正在看助手界面，可能正要定标）。
+     * 2. 前台命中游戏包名（已学习到的优先，其次内置的）→ 显示。
+     * 3. 前台是明确的其他应用 → 收起。
+     * 4. 读不到前台包名 → **显示**。
+     *
+     * 第 4 条与之前相反。之前「读不到就保持现状」看着更保守，实际是个陷阱：
+     * 一旦某次判断成「不在游戏」把悬浮层收掉，后面只要持续读不到（权限被
+     * 回收、厂商 ROM 限制、包名不匹配），就永远显示不回来。宁可多显示。
+     */
+    private fun decideOverlayVisibility(): Boolean? {
+        val nowPkg = ForegroundWatch.foregroundPackage(this) ?: return true
+        if (nowPkg != lastForegroundPkg) {
+            Log.i(
+                TAG,
+                "foreground=$nowPkg learned=${learnedPackage()} " +
+                    "builtin=${settings.gameSource.packageName}",
+            )
+            lastForegroundPkg = nowPkg
+        }
+        // 自己：保持显示，别让用户在自己界面里看不到按钮。
+        if (nowPkg == packageName) return true
+        val targets = buildList {
+            learnedPackage()?.let { add(it) }
+            add(settings.gameSource.packageName)
+        }
+        val onGame = targets.any { nowPkg == it || nowPkg.startsWith("$it.") }
+        return onGame
+    }
+
+    /**
+     * 抓帧前先记下「此刻的前台包名」，识别出棋盘后（[confirmLearnedPackage]）
+     * 才真正采纳。
+     *
+     * 分两步是因为：抓帧那会儿游戏一定在前台，但识别要跑几百毫秒甚至几秒，
+     * 期间用户可能已经切走。所以记录要在抓帧前做，确认要在识别后做。
+     */
+    private fun rememberForegroundPackage() {
+        val pkg = ForegroundWatch.foregroundPackage(this)
+        pendingLearnedPackage = if (pkg != null && pkg != packageName) pkg else null
+    }
+
+    /** 识别确认是棋盘后调用，把抓帧前记下的包名正式记为游戏包名。 */
+    private fun confirmLearnedPackage() {
+        val pkg = pendingLearnedPackage ?: return
+        if (pkg.startsWith("com.android.") || pkg.startsWith("com.google.android.")) return
+        SettingsStore.saveLearnedPackage(this, settings.gameSource, pkg)
+        lastLearnedPackage = pkg
+        Log.i(TAG, "learned game package $pkg for ${settings.gameSource.key}")
+    }
+
+    private fun learnedPackage(): String? {
+        lastLearnedPackage?.let { return it }
+        val pkg = SettingsStore.loadLearnedPackage(this, settings.gameSource)
+        lastLearnedPackage = pkg
+        return pkg
     }
 
     /**
@@ -530,6 +586,10 @@ class OverlayService : Service() {
             return
         }
         settings = SettingsStore.load(this)
+
+        // 抓帧前记下此刻的前台包名；识别确认是棋盘后再正式记为该游戏的包名。
+        // 渠道包名千差万别，实测比写死可靠得多。
+        rememberForegroundPackage()
 
         // 当前选中的游戏还没有自己的模板时，明确拒绝分析。
         // 绝不能退回另一套模板——两套棋子画法不同，硬套只会读出一盘错子。
@@ -726,6 +786,12 @@ class OverlayService : Service() {
                 val result = recognition ?: return@Thread
                 if (cancelRequested || token != analysisToken) return@Thread
                 lastCalibration = usedCalibration
+
+                // 识别出足够多的棋子 → 刚才那一帧确实是棋盘，说明点「分」时
+                // 游戏就在前台。这时再确认一次包名，比单纯信任「点按钮那一刻
+                // 的前台应用」可靠：用户若在助手界面误点，识别不出棋盘，
+                // 就不会把助手/桌面误记成游戏。
+                if (result.occupied().size >= 10) confirmLearnedPackage()
 
                 dumpDiagnostics(frame, usedCalibration, result, settings)
                 val sideGuess = Recognizer.inferSideToMove(
