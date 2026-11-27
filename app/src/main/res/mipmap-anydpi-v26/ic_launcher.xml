@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android 8.0–12 的自适应图标。
+    注意这里**不能**写 <monochrome>：那个标签是 API 33 才有的，
+    放在 v26 里在 29–32 上会解析失败。单色版见 mipmap-anydpi-v33。
+-->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

@@ -241,7 +241,7 @@ class OverlayService : Service() {
             textSize = 20f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(215, 46, 125, 143))
+            setBackgroundColor(Color.argb(215, 76, 122, 107))
             setOnTouchListener(DragTouch())
         }
 

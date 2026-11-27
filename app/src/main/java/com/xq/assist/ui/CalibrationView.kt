@@ -72,17 +72,17 @@ class CalibrationView(context: Context) : View(context) {
 
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 46, 125, 143)
+        color = Palette.GRID_ON_IMAGE
         style = Paint.Style.STROKE
         strokeWidth = 1.5f * density
     }
     private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E67E22")
+        color = Palette.HANDLE_ON_IMAGE
         style = Paint.Style.STROKE
         strokeWidth = 3f * density
     }
     private val activePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E67E22")
+        color = Palette.HANDLE_ON_IMAGE
         style = Paint.Style.FILL
     }
     private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

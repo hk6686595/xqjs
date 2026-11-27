@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    通知栏小图标：系统会把它整体染成单色，所以只要 alpha 轮廓，
+    不能用自适应图标（那会被裁成一团）。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M6.5,17.5 L14,10" />
+
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M19,5 L17.6,11.8 L11.6,6.4 Z" />
+</vector>

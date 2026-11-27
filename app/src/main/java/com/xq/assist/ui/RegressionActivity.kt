@@ -3,9 +3,10 @@ package com.xq.assist.ui
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.xq.assist.capture.Calibration
@@ -165,12 +166,48 @@ class RegressionActivity : Activity() {
         output = TextView(this).apply {
             text = "正在加载模板并跑回归…"
             textSize = 12f
-            setTextColor(Color.parseColor("#2B2926"))
-            setPadding(24, 24, 24, 24)
+            setTextColor(Palette.INK)
             setTextIsSelectable(true)
             gravity = Gravity.START
+            setLineSpacing(Design.dp(this@RegressionActivity, 2f).toFloat(), 1f)
+            typeface = android.graphics.Typeface.MONOSPACE
         }
-        setContentView(ScrollView(this).apply { addView(output) })
+        val card = Design.card(this).apply {
+            addView(output)
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(Design.dp(this@RegressionActivity, 16f), 0,
+                Design.dp(this@RegressionActivity, 16f), Design.dp(this@RegressionActivity, 24f))
+            addView(card)
+        }
+        val toolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Design.dp(this@RegressionActivity, 8f),
+                Design.dp(this@RegressionActivity, 8f),
+                Design.dp(this@RegressionActivity, 16f),
+                Design.dp(this@RegressionActivity, 4f))
+            addView(Design.chip(this@RegressionActivity, "‹ 返回").apply {
+                setOnClickListener { finish() }
+            })
+            addView(Design.title(this@RegressionActivity, "识别自测", 18f).apply {
+                setPadding(Design.dp(this@RegressionActivity, 12f), 0, 0, 0)
+            })
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.BG)
+            addView(toolbar)
+            addView(ScrollView(this@RegressionActivity).apply {
+                isFillViewport = true
+                addView(content)
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            ))
+        }
+        Design.padForSystemBars(root)
+        setContentView(root)
 
         Thread {
             val text = runAll()

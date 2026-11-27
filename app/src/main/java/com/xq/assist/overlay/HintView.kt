@@ -15,6 +15,7 @@ import com.xq.assist.capture.CellGuess
 import com.xq.assist.core.Board
 import com.xq.assist.core.Move
 import com.xq.assist.core.Pieces
+import com.xq.assist.ui.Palette
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -60,36 +61,37 @@ class HintView(context: Context) : View(context) {
     private var lastSpan = 0f
 
     private val gridLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(200, 0, 200, 230)
+        color = Palette.GRID_ON_IMAGE
         style = Paint.Style.STROKE
         strokeWidth = 1.6f * density
     }
     private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#00C8E6")
+        color = Palette.HANDLE_ON_IMAGE
         style = Paint.Style.STROKE
         strokeWidth = 3f * density
     }
 
     private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(225, 46, 125, 143)
+        color = Palette.ARROW_ON_IMAGE
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
     private val altPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(140, 46, 125, 143)
+        // 后续着法比主箭头淡一档，用 ARROW_ON_IMAGE 的 alpha 压下来。
+        color = Color.argb(145, 46, 139, 112)
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(55, 46, 125, 143)
+        color = Color.argb(58, 46, 139, 112)
         style = Paint.Style.FILL
     }
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1F6F82")
+        color = Palette.ARROW_EDGE
         style = Paint.Style.STROKE
     }
     private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(225, 46, 125, 143)
+        color = Palette.ARROW_ON_IMAGE
         style = Paint.Style.FILL
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -126,11 +128,11 @@ class HintView(context: Context) : View(context) {
     private val labelRect = RectF()
     private val borderRed = Color.parseColor("#D87562")
     private val borderBlack = Color.parseColor("#BFB6A4")
-    private val borderLow = Color.parseColor("#E67E22")
-    private val confLowColor = Color.parseColor("#F0B27A")
+    private val borderLow = Color.parseColor("#C98A4B")
+    private val confLowColor = Color.parseColor("#E0B583")
     private val confNormalColor = Color.parseColor("#D8CFC0")
     private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1F6F82")
+        color = Palette.ARROW_EDGE
         style = Paint.Style.FILL
     }
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

@@ -3,7 +3,6 @@ package com.xq.assist.ui
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -12,17 +11,17 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
+import android.view.ViewOutlineProvider
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.xq.assist.capture.CalibrationStore
 import com.xq.assist.capture.GameSource
 import com.xq.assist.capture.TemplateSet
 import com.xq.assist.core.Board
-import com.xq.assist.core.Fen
-import com.xq.assist.core.Iccs
 import com.xq.assist.core.Notation
 import com.xq.assist.core.Pieces
 import com.xq.assist.engine.AnalysisSettings
@@ -38,10 +37,10 @@ import java.io.FileOutputStream
 import kotlin.math.abs
 
 /**
- * 入口页：授权录屏 → 抓一帧 → 保存到应用目录并预览。
+ * 入口页：授权录屏 → 抓一帧 → 预览，并作为各项功能的入口。
  *
- * 这是 M1 的验证界面，用来看清「游戏画面能否被 MediaProjection 抓到」
- * （如果抓到黑屏，说明游戏设置了 FLAG_SECURE，整个方案要重新评估）。
+ * 界面按「抓屏 / 悬浮提示 / 识别与引擎」三组卡片排布，分析参数与诊断项
+ * 收进 [SettingsActivity]；这里只留常用的一层入口，避免一排按钮糊成一片。
  */
 class MainActivity : Activity() {
 
@@ -51,21 +50,25 @@ class MainActivity : Activity() {
     }
 
     private lateinit var status: TextView
+    private lateinit var statusChip: TextView
+    private lateinit var captureRowValue: TextView
     private lateinit var preview: ImageView
+    private lateinit var previewEmpty: TextView
+    private lateinit var captureToggle: TextView
+    private lateinit var grabButton: TextView
+    private lateinit var overlaySwitch: Design.SwitchRow
+    private lateinit var calibrationValue: TextView
+    private lateinit var autoHideValue: TextView
+    private lateinit var gameSegment: Design.SegmentedControl
+    private lateinit var gameNote: TextView
+    private lateinit var engineSegment: Design.SegmentedControl
+    private lateinit var engineNote: TextView
+    private lateinit var nnueValue: TextView
+
+    /** 程序改动 Switch 状态时会触发监听，用它挡掉回环。 */
+    private var syncingSwitch = false
 
     private var settings = AnalysisSettings()
-
-    private lateinit var btnMovetime: Button
-    private lateinit var btnThreads: Button
-    private lateinit var btnHash: Button
-    private lateinit var btnPlayerSide: Button
-    private lateinit var btnForcedSide: Button
-    private lateinit var btnDiagnostics: Button
-    private lateinit var btnCellLabels: Button
-    private lateinit var btnGameSource: Button
-    private lateinit var btnEngineKind: Button
-    private lateinit var btnAutoHide: Button
-    private lateinit var btnForgetPackages: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,201 +84,314 @@ class MainActivity : Activity() {
             )
         }
 
-        status = TextView(this).apply {
-            text = "先点「开始抓屏」并允许录屏，然后点「抓一帧」"
-            textSize = 15f
-            setTextColor(Color.parseColor("#3A352E"))
-            setPadding(24, 16, 24, 16)
-        }
+        setContentView(buildHeaderAndBody())
+        renderSettings()
+    }
 
-        val btnStart = Button(this).apply {
-            text = "开始抓屏"
-            setOnClickListener { requestProjection() }
-        }
-        val btnGrab = Button(this).apply {
-            text = "抓一帧"
-            setOnClickListener { grabOnce() }
-        }
-        val btnStop = Button(this).apply {
-            text = "停止抓屏"
-            setOnClickListener {
-                startService(
-                    Intent(this@MainActivity, ScreenCaptureService::class.java).apply {
-                        action = ScreenCaptureService.ACTION_STOP
-                    },
-                )
-                if (!OverlayService.isShowing) EngineHolder.close()
-                status.text = "已停止抓屏\n${settingsSummary()}"
-            }
-        }
-        val btnRegression = Button(this).apply {
-            text = "识别自测"
-            setOnClickListener {
-                startActivity(Intent(this@MainActivity, RegressionActivity::class.java))
-            }
-        }
-        val btnDownload = Button(this).apply {
-            text = "下载权重"
-            setOnClickListener { downloadNnue() }
-        }
-        val btnEngine = Button(this).apply {
-            text = "引擎自测"
-            setOnClickListener { engineSelfTest() }
-        }
-        val btnSetup = Button(this).apply {
-            text = "定标"
-            setOnClickListener { openSetup() }
-        }
-        val btnOverlay = Button(this).apply {
-            text = "悬浮提示"
-            setOnClickListener { toggleOverlay() }
-        }
-        btnAutoHide = Button(this).apply {
-            text = "自动收起"
-            setOnClickListener { openUsageAccess() }
-        }
-        btnForgetPackages = Button(this).apply {
-            text = "重新学习游戏包名"
-            visibility = View.GONE
-            setOnClickListener {
-                SettingsStore.clearLearnedPackages(this@MainActivity)
-                val now = ForegroundWatch.foregroundPackage(this@MainActivity)
-                if (now != null && now != packageName) {
-                    SettingsStore.saveLearnedPackage(
-                        this@MainActivity, settings.gameSource, now,
-                    )
-                    status.text = "已重新学习：${settings.gameSource.label} → $now"
-                } else {
-                    status.text = "已清除。请回到游戏里点一次「分」，助手会自动记住游戏包名"
-                }
-            }
-        }
+    // ------------------------------------------------------------------ 布局
 
-        val buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnStart)
-            addView(btnGrab)
-            addView(btnStop)
-        }
-        val buttons2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnRegression)
-            addView(btnDownload)
-            addView(btnEngine)
-        }
-        val buttons3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnSetup)
-            addView(btnOverlay)
-            addView(btnAutoHide)
-        }
-
-        btnMovetime = Button(this).apply {
-            setOnClickListener {
-                updateSettings { it.copy(movetimeMs = AnalysisSettings.nextMovetime(it.movetimeMs)) }
-            }
-        }
-        btnThreads = Button(this).apply {
-            setOnClickListener {
-                updateSettings { it.copy(threads = AnalysisSettings.nextThreads(it.threads)) }
-            }
-        }
-        btnHash = Button(this).apply {
-            setOnClickListener {
-                updateSettings { it.copy(hashMb = AnalysisSettings.nextHash(it.hashMb)) }
-            }
-        }
-        btnPlayerSide = Button(this).apply {
-            setOnClickListener {
-                updateSettings { it.copy(playerSide = AnalysisSettings.cycleSide(it.playerSide)) }
-            }
-        }
-        btnForcedSide = Button(this).apply {
-            setOnClickListener {
-                updateSettings {
-                    it.copy(forcedSideToMove = AnalysisSettings.cycleSide(it.forcedSideToMove))
-                }
-            }
-        }
-        btnDiagnostics = Button(this).apply {
-            setOnClickListener {
-                updateSettings { it.copy(saveDiagnosticFrame = !it.saveDiagnosticFrame) }
-            }
-        }
-        btnCellLabels = Button(this).apply {
-            setOnClickListener {
-                updateSettings { it.copy(showCellLabels = !it.showCellLabels) }
-            }
-        }
-        btnGameSource = Button(this).apply {
-            setOnClickListener {
-                updateSettings { it.copy(gameSource = GameSource.cycle(it.gameSource)) }
-            }
-        }
-        btnEngineKind = Button(this).apply {
-            setOnClickListener {
-                updateSettings { it.copy(engineKind = EngineKind.cycle(it.engineKind)) }
-            }
-        }
-
-        // 一行最多 3 个按钮：窄屏上横排 4~5 个会把最后一个挤出屏幕
-        // （之前「标注」就是这么被挤掉的）。
-        val settingsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnGameSource)
-            addView(btnEngineKind)
-        }
-        val settingsRow2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnMovetime)
-            addView(btnThreads)
-            addView(btnHash)
-        }
-        val settingsRow3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnCellLabels)
-            addView(btnPlayerSide)
-            addView(btnForcedSide)
-        }
-        val settingsRow4 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnDiagnostics)
-            addView(btnForgetPackages)
-        }
-
-        preview = ImageView(this).apply {
-            adjustViewBounds = true
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.parseColor("#2B2926"))
-        }
-
+    private fun buildHeaderAndBody(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F3EADB"))
-            addView(status)
-            addView(buttons)
-            addView(buttons2)
-            addView(buttons3)
-            addView(settingsRow)
-            addView(settingsRow2)
-            addView(settingsRow3)
-            addView(settingsRow4)
-            addView(
-                preview,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
-                ),
-            )
+            setBackgroundColor(Palette.BG)
         }
-        setContentView(root)
-        renderSettings()
+        root.addView(buildHeader())
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(Design.dp(this@MainActivity, 16f), 0,
+                Design.dp(this@MainActivity, 16f), Design.dp(this@MainActivity, 24f))
+        }
+        content.addView(buildCaptureCard())
+        content.addView(buildOverlayCard())
+        content.addView(buildRecognitionCard())
+        content.addView(buildFooter())
+
+        root.addView(
+            ScrollView(this).apply {
+                isFillViewport = true
+                addView(content)
+            },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            ),
+        )
+        Design.padForSystemBars(root)
+        return root
+    }
+
+    private fun buildHeader(): View {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(Design.dp(this@MainActivity, 20f), Design.dp(this@MainActivity, 10f),
+                Design.dp(this@MainActivity, 20f), Design.dp(this@MainActivity, 12f))
+        }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(Design.title(this, "天天象棋助手", 21f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        statusChip = TextView(this).apply {
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setPadding(Design.dp(this@MainActivity, 11f), Design.dp(this@MainActivity, 5f),
+                Design.dp(this@MainActivity, 11f), Design.dp(this@MainActivity, 5f))
+        }
+        titleRow.addView(statusChip)
+
+        status = TextView(this).apply {
+            text = "先完成抓屏，再到游戏里开启悬浮提示"
+            textSize = 12.5f
+            setTextColor(Palette.INK_SOFT)
+            setLineSpacing(Design.dp(this@MainActivity, 3f).toFloat(), 1f)
+            setPadding(0, Design.dp(this@MainActivity, 8f), 0, 0)
+        }
+        header.addView(titleRow)
+        header.addView(status)
+        return header
+    }
+
+    private fun buildCaptureCard(): View {
+        val card = Design.card(this)
+        card.addView(Design.label(this, "第 1 步 · 抓屏"))
+
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 6f),
+                0, Design.dp(this@MainActivity, 12f))
+        }
+        statusRow.addView(Design.title(this, "录屏通道").apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        captureRowValue = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Palette.INK_SOFT)
+        }
+        statusRow.addView(captureRowValue)
+        card.addView(statusRow)
+
+        captureToggle = Design.button(this, "开始抓屏").apply {
+            setOnClickListener { toggleCapture() }
+        }
+        grabButton = Design.button(this, "抓一帧", primary = false).apply {
+            setOnClickListener { grabOnce() }
+        }
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(captureToggle, LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(grabButton, LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = Design.dp(this@MainActivity, 10f)
+            })
+        }
+        card.addView(buttons)
+
+        preview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Palette.SUNKEN)
+            visibility = View.GONE
+        }
+        previewEmpty = TextView(this).apply {
+            text = "抓一帧后会在这里预览"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(Palette.INK_FAINT)
+        }
+        val frame = FrameLayout(this).apply {
+            background = Design.rounded(this@MainActivity, Palette.SUNKEN, 14f)
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(
+                        0, 0, view.width, view.height,
+                        Design.dp(this@MainActivity, 14f).toFloat(),
+                    )
+                }
+            }
+            addView(previewEmpty, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(preview, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Design.dp(this@MainActivity, 172f),
+            ).apply { topMargin = Design.dp(this@MainActivity, 12f) }
+        }
+        card.addView(frame)
+        return card
+    }
+
+    private fun buildOverlayCard(): View {
+        val card = Design.card(this)
+        card.addView(Design.label(this, "第 2 步 · 对局内提示"))
+
+        overlaySwitch = Design.SwitchRow(this)
+        overlaySwitch.bind("悬浮提示", "游戏里点右侧圆钮分析", false) { checked ->
+            if (!syncingSwitch) setOverlayEnabled(checked)
+        }
+        card.addView(overlaySwitch)
+
+        card.addView(Design.divider(this))
+
+        val calibrationRow = Design.row(
+            this, "校准棋盘", null, "定标可以按游戏各存一份",
+            onClick = { openSetup() },
+        )
+        calibrationValue = calibrationRow.valueView
+        card.addView(calibrationRow)
+
+        val autoHideRow = Design.row(
+            this, "切出游戏自动收起", null, "需要「使用情况访问」权限",
+            onClick = { openUsageAccess() },
+        )
+        autoHideValue = autoHideRow.valueView
+        card.addView(autoHideRow)
+        return card
+    }
+
+    private fun buildRecognitionCard(): View {
+        val card = Design.card(this)
+        card.addView(Design.label(this, "识别目标"))
+        gameSegment = Design.SegmentedControl(this)
+        card.addView(gameSegment, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = Design.dp(this@MainActivity, 4f) })
+        gameNote = Design.subtitle(this, "").apply {
+            setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 8f), 0, 0)
+        }
+        card.addView(gameNote)
+
+        card.addView(Design.divider(this))
+
+        card.addView(Design.label(this, "引擎"))
+        engineSegment = Design.SegmentedControl(this)
+        card.addView(engineSegment, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = Design.dp(this@MainActivity, 4f) })
+        engineNote = Design.subtitle(this, "").apply {
+            setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 8f), 0, 0)
+        }
+        card.addView(engineNote)
+
+        card.addView(Design.divider(this))
+
+        val nnueRow = Design.row(
+            this, "皮卡鱼权重", null, "约 48 MB，只需下载一次",
+            onClick = { downloadNnue() },
+        )
+        nnueValue = nnueRow.valueView
+        card.addView(nnueRow)
+
+        card.addView(Design.row(this, "识别自测", subtitle = "8 张实机截图逐格对拍",
+            onClick = {
+                startActivity(Intent(this@MainActivity, RegressionActivity::class.java))
+            }))
+        card.addView(Design.row(this, "引擎自测", subtitle = "用开局局面求一手",
+            onClick = { engineSelfTest() }))
+        return card
+    }
+
+    private fun buildFooter(): View {
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, Design.dp(this@MainActivity, 16f), 0, 0)
+        }
+        footer.addView(Design.row(this, "分析参数与诊断",
+            subtitle = "思考时间 · 线程 · 标注 · 诊断帧",
+            onClick = {
+                startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+            }))
+        footer.addView(Design.subtitle(this, "v0.4.3 · 画面仅在本机识别，不上传").apply {
+            setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 10f), 0, 0)
+            setTextColor(Palette.INK_FAINT)
+        })
+        return footer
+    }
+
+    // ------------------------------------------------------------ 状态渲染
+
+    private fun renderSettings() {
+        // 以磁盘上的最新值为基准：悬浮层圆片也可能改过「轮走方」等设置。
+        settings = SettingsStore.load(this)
+
+        val capturing = ScreenCaptureService.instance != null
+        captureToggle.text = if (capturing) "停止抓屏" else "开始抓屏"
+        grabButton.isEnabled = capturing
+        grabButton.alpha = if (capturing) 1f else 0.45f
+        captureRowValue.text = ScreenCaptureService.instance?.let {
+            "运行中 ${it.captureWidth}×${it.captureHeight}"
+        } ?: "未启动"
+        captureRowValue.setTextColor(if (capturing) Palette.ACCENT_DEEP else Palette.INK_SOFT)
+
+        statusChip.text = when {
+            OverlayService.isShowing -> "对局中"
+            capturing -> "抓屏中"
+            else -> "未就绪"
+        }
+        statusChip.setTextColor(
+            if (capturing || OverlayService.isShowing) Palette.ACCENT_DEEP else Palette.INK_SOFT,
+        )
+        statusChip.background = Design.rounded(
+            this,
+            if (capturing || OverlayService.isShowing) Palette.ACCENT_WASH else Palette.SUNKEN,
+            999f,
+        )
+
+        syncingSwitch = true
+        overlaySwitch.bind(
+            "悬浮提示",
+            if (OverlayService.isShowing) "已开启 · 点右侧圆钮分析" else "游戏里点右侧圆钮分析",
+            OverlayService.isShowing,
+        ) { checked -> if (!syncingSwitch) setOverlayEnabled(checked) }
+        syncingSwitch = false
+
+        val calibrations = CalibrationStore(this).loadForGame(settings.gameSource)
+        calibrationValue.text = if (calibrations.isEmpty()) "未定标" else "${calibrations.size} 份"
+
+        autoHideValue.text = if (ForegroundWatch.hasUsageAccess(this)) "已授权" else "去授权"
+        autoHideValue.setTextColor(
+            if (ForegroundWatch.hasUsageAccess(this)) Palette.INK_SOFT else Palette.WARN,
+        )
+
+        // 识别目标：缺模板/缺定标直接写在分段控件下方，切过去就知道还差什么。
+        gameSegment.submit(
+            GameSource.entries.map { it.label },
+            GameSource.entries.indexOf(settings.gameSource),
+        ) { index ->
+            updateSettings { it.copy(gameSource = GameSource.entries[index]) }
+        }
+        val hasTemplates = TemplateSet.available(assets, settings.gameSource)
+        val hasCalibration = calibrations.isNotEmpty()
+        gameNote.text = when {
+            !hasTemplates -> "缺少该游戏的棋子模板，无法识别；请补 assets/templates"
+            !hasCalibration -> "还没有这个游戏的定标，识别前需要先「校准棋盘」"
+            else -> "模板与定标都已就绪"
+        }
+        gameNote.setTextColor(
+            if (hasTemplates && hasCalibration) Palette.INK_FAINT else Palette.WARN,
+        )
+
+        engineSegment.submit(
+            EngineKind.entries.map { it.label },
+            EngineKind.entries.indexOf(settings.engineKind),
+        ) { index ->
+            updateSettings { it.copy(engineKind = EngineKind.entries[index]) }
+        }
+        val engineReady = EngineHolder.isAvailable(this, settings.engineKind)
+        engineNote.text = when {
+            engineReady -> "皮卡鱼棋力最强但启动慢；象眼零启动延迟"
+            settings.engineKind.needsNnue -> "缺少 NNUE 权重，点下方「皮卡鱼权重」下载"
+            else -> "该引擎在当前设备不可用（只有 arm64 版本，模拟器请用象眼）"
+        }
+        engineNote.setTextColor(if (engineReady) Palette.INK_FAINT else Palette.WARN)
+
+        nnueValue.text = if (NnueAssets.isReady(this)) "已就绪" else "未下载"
+        nnueValue.setTextColor(
+            if (NnueAssets.isReady(this)) Palette.INK_SOFT else Palette.WARN,
+        )
     }
 
     private fun updateSettings(transform: (AnalysisSettings) -> AnalysisSettings) {
@@ -283,7 +399,6 @@ class MainActivity : Activity() {
         settings = transform(SettingsStore.load(this))
         SettingsStore.save(this, settings)
         renderSettings()
-        status.text = settingsSummary()
         // 悬浮层开着时让「标注/轮走方」立即生效，不用等下一次分析。
         if (OverlayService.instance != null) {
             startService(
@@ -294,56 +409,28 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun renderSettings() {
-        btnMovetime.text = AnalysisSettings.movetimeLabel(settings.movetimeMs)
-        btnThreads.text = AnalysisSettings.threadsLabel(settings.threads)
-        btnHash.text = AnalysisSettings.hashLabel(settings.hashMb)
-        btnPlayerSide.text = "我执 ${AnalysisSettings.sideLabel(settings.playerSide)}"
-        btnForcedSide.text = "轮走 ${AnalysisSettings.sideLabel(settings.forcedSideToMove)}"
-        btnCellLabels.text = "标注 ${if (settings.showCellLabels) "开" else "关"}"
-        btnDiagnostics.text = "诊断帧 ${if (settings.saveDiagnosticFrame) "开" else "关"}"
-        // 直接显示授权状态：未授权时按钮本身就是「去授权」，避免用户反复点
-        // 却不知道还差一步系统设置。
-        btnAutoHide.text = "自动收起 " + if (ForegroundWatch.hasUsageAccess(this)) "开" else "（去授权）"
-        // 模板缺失的来源标出「缺模板」，避免用户切过去后一头雾水。
-        // 模板与定标都是**按游戏分开**的，缺哪个就在按钮上标出来，
-        // 免得用户切过去点「分」才发现要重新弄。
-        val hasTemplates = TemplateSet.available(assets, settings.gameSource)
-        val hasCalibration = CalibrationStore(this)
-            .loadForGame(settings.gameSource).isNotEmpty()
-        btnGameSource.text = "识别 " + settings.gameSource.label + when {
-            !hasTemplates -> "（缺模板）"
-            !hasCalibration -> "（缺定标）"
-            else -> ""
-        }
-        // 引擎不可用时直接标在按钮上（皮卡鱼缺权重 / 佳佳在模拟器上没有
-        // arm64 二进制），免得切过去点「分」才发现。
-        btnEngineKind.text = "引擎 " + settings.engineKind.label + when {
-            EngineHolder.isAvailable(this, settings.engineKind) -> ""
-            settings.engineKind.needsNnue -> "（缺权重）"
-            else -> "（本机不可用）"
-        }
-    }
-
-    private fun settingsSummary(): String = buildString {
-        append("识别 ${settings.gameSource.label} · ")
-        append("思考 ${settings.movetimeMs}ms · ")
-        append(AnalysisSettings.threadsLabel(settings.threads))
-        append(" · Hash ${settings.hashMb}MB\n")
-        append("我执 ${AnalysisSettings.sideLabel(settings.playerSide)} · ")
-        append("轮走 ${AnalysisSettings.sideLabel(settings.forcedSideToMove)}")
-    }
-
     override fun onResume() {
         super.onResume()
-        // 悬浮层圆片也可能改「轮走方」，回来时重新读一遍。
-        settings = SettingsStore.load(this)
         renderSettings()
-        val svc = ScreenCaptureService.instance
-        if (svc != null) {
-            status.text = "抓屏进行中：${svc.captureWidth}x${svc.captureHeight}\n" +
-                settingsSummary()
+        if (ScreenCaptureService.instance != null) {
+            status.text = "抓屏进行中，回到游戏并开启「悬浮提示」即可分析"
         }
+    }
+
+    // ------------------------------------------------------------ 抓屏流程
+
+    private fun toggleCapture() {
+        val service = ScreenCaptureService.instance
+        if (service == null) {
+            requestProjection()
+            return
+        }
+        startService(Intent(this, ScreenCaptureService::class.java).apply {
+            action = ScreenCaptureService.ACTION_STOP
+        })
+        if (!OverlayService.isShowing) EngineHolder.close()
+        status.text = "已停止抓屏"
+        renderSettings()
     }
 
     private fun requestProjection() {
@@ -367,6 +454,7 @@ class MainActivity : Activity() {
         }
         startForegroundService(intent)
         status.text = "抓屏已启动，正在等待首帧…"
+        renderSettings()
         preview.postDelayed({ grabOnce() }, 700)
     }
 
@@ -381,20 +469,63 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    private fun grabOnce() {
+        val svc = ScreenCaptureService.instance
+        if (svc == null) {
+            status.text = "请先「开始抓屏」并允许录屏"
+            return
+        }
+        status.text = "正在抓取画面…"
+        Thread {
+            val bmp: Bitmap? = svc.captureFrame()
+            runOnUiThread {
+                if (bmp == null) {
+                    status.text = "抓帧失败：${svc.lastError ?: "未知原因"}"
+                    return@runOnUiThread
+                }
+                preview.setImageBitmap(bmp)
+                preview.visibility = View.VISIBLE
+                previewEmpty.visibility = View.GONE
+
+                val dir = getExternalFilesDir(null) ?: filesDir
+                val file = File(dir, "capture-${System.currentTimeMillis()}.png")
+                try {
+                    FileOutputStream(file).use {
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                    status.text = "已抓取 ${bmp.width}×${bmp.height}，存到应用目录"
+                    Toast.makeText(this, "已保存截图", Toast.LENGTH_SHORT).show()
+                } catch (t: Throwable) {
+                    status.text = "保存失败：${t.message}"
+                }
+            }
+        }.start()
+    }
+
+    // ------------------------------------------------------------ 权重/引擎
+
     private fun downloadNnue() {
         status.text = "开始下载权重（约 48MB）…"
+        nnueValue.text = "下载中…"
         Thread {
             try {
-                val file = NnueAssets.download(this) { done, total ->
+                NnueAssets.download(this) { done, total ->
                     val mb = done / 1024 / 1024
                     val totalMb = if (total > 0) "${total / 1024 / 1024}" else "?"
-                    runOnUiThread { status.text = "下载权重 $mb / $totalMb MB" }
+                    runOnUiThread {
+                        status.text = "下载权重 $mb / $totalMb MB"
+                        nnueValue.text = "$mb MB"
+                    }
                 }
                 runOnUiThread {
-                    status.text = "权重已就绪：${file.absolutePath}\n点「引擎自测」验证"
+                    status.text = "权重已就绪，可以点「引擎自测」验证"
+                    renderSettings()
                 }
             } catch (t: Throwable) {
-                runOnUiThread { status.text = "下载失败：${t.message}" }
+                runOnUiThread {
+                    status.text = "下载失败：${t.message}"
+                    renderSettings()
+                }
             }
         }.start()
     }
@@ -404,7 +535,7 @@ class MainActivity : Activity() {
         if (!EngineHolder.isAvailable(this, settings.engineKind)) {
             status.text = when {
                 settings.engineKind.needsNnue ->
-                    "缺少 NNUE 权重，请先点「下载权重」（或把引擎切到佳佳/象眼）"
+                    "缺少 NNUE 权重，请先下载（或把引擎切到佳佳/象眼）"
                 else ->
                     "「${settings.engineKind.label}」在当前设备不可用" +
                         "（仅提供 arm64 版本，模拟器请用象眼）"
@@ -434,10 +565,9 @@ class MainActivity : Activity() {
 
                 runOnUiThread {
                     status.text = buildString {
-                        append("引擎：${engine.label}\n")
-                        append("最佳着法：${if (move == null) "—" else "${move.fromX},${move.fromY}->${move.toX},${move.toY}"}（$notation）\n")
-                        append("评分：$score  深度：${result.depth ?: "—"}\n")
-                        append("用时：${String.format("%.0f", result.elapsedMs)} ms")
+                        append("${engine.label} 自测通过：")
+                        append("$notation · $score · ")
+                        append("${String.format("%.0f", result.elapsedMs)}ms")
                         result.error?.let { append("\n注意：$it") }
                     }
                 }
@@ -447,9 +577,11 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    // ------------------------------------------------------------ 定标/悬浮
+
     private fun openSetup() {
         if (ScreenCaptureService.instance == null) {
-            status.text = "请先「开始抓屏」再定标"
+            status.text = "请先「开始抓屏」再校准棋盘"
             return
         }
         if (OverlayService.isShowing) {
@@ -462,67 +594,44 @@ class MainActivity : Activity() {
         startActivity(Intent(this, SetupActivity::class.java))
     }
 
-    private fun toggleOverlay() {
-        if (!Settings.canDrawOverlays(this)) {
+    private fun setOverlayEnabled(enabled: Boolean) {
+        if (enabled && !Settings.canDrawOverlays(this)) {
+            syncingSwitch = true
+            overlaySwitch.bind(
+                "悬浮提示", "游戏里点右侧圆钮分析", false,
+            ) { checked -> if (!syncingSwitch) setOverlayEnabled(checked) }
+            syncingSwitch = false
             startActivity(
                 Intent(
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:$packageName"),
                 ),
             )
-            status.text = "请允许「显示在其他应用上层」权限，然后再次点「悬浮提示」"
+            status.text = "请允许「显示在其他应用上层」，然后再次打开悬浮提示"
             return
         }
-        val action = if (OverlayService.isShowing) {
-            OverlayService.ACTION_HIDE
-        } else {
-            OverlayService.ACTION_SHOW
-        }
+        val action = if (enabled) OverlayService.ACTION_SHOW else OverlayService.ACTION_HIDE
         startService(Intent(this, OverlayService::class.java).apply { this.action = action })
-        if (action == OverlayService.ACTION_SHOW) {
+        if (enabled) {
             // 悬浮层会随「游戏是否在前台」自动收起/恢复，这个判断要靠
             // 「使用情况访问」权限。没授权时功能仍然可用，只是不会自动收起。
             status.text = if (ForegroundWatch.hasUsageAccess(this)) {
-                "悬浮提示已开启：点屏幕右侧圆形「分」按钮分析（切出游戏会自动收起）"
+                "悬浮提示已开启：回到游戏，点屏幕右侧圆钮分析"
             } else {
-                "悬浮提示已开启：点「分」按钮分析\n" +
-                    "未授权「使用情况访问」，切出游戏时不会自动收起（可点「自动收起」授权）"
+                "悬浮提示已开启；未授权「使用情况访问」，切出游戏时不会自动收起"
             }
         } else {
             status.text = "悬浮提示已关闭"
         }
+        renderSettings()
     }
 
     /** 引导用户授予「使用情况访问」权限，悬浮层才能感知游戏是否在前台。 */
     private fun openUsageAccess() {
         if (ForegroundWatch.hasUsageAccess(this)) {
-            // 已授权时把当前识别结果直接显示出来：用户不用 adb 就能确认
-            // 包名匹配是否正确（切换游戏后回来点一次即可对照）。
-            val now = ForegroundWatch.foregroundPackage(this)
-            val learned = SettingsStore.loadLearnedPackage(this, settings.gameSource)
-            val matched = settings.gameSource.matchesPackage(now) ||
-                (learned != null && now != null &&
-                    (now == learned || now.startsWith("$learned.")))
-            status.text = buildString {
-                append("「使用情况访问」已授权\n")
-                append("当前前台：${now ?: "读取不到"}\n")
-                append("识别目标：${settings.gameSource.label}\n")
-                append("  内置包名：${settings.gameSource.packageNames.joinToString(" / ")}")
-                if (learned != null) append("\n  已学习：$learned") else append("\n  已学习：（还没记录）")
-                append("\n")
-                append(
-                    when {
-                        now == null -> "读取不到前台应用；请确认「使用情况访问」确实已打开"
-                        matched -> "✓ 匹配：在游戏里会显示悬浮层"
-                        else -> "✗ 不匹配：当前前台不是所选游戏，悬浮层会被收起"
-                    },
-                )
-                if (!matched) append("\n\n如果当前确实在游戏里，请点下方按钮重新学习")
-            }
-            btnForgetPackages.visibility = View.VISIBLE
+            status.text = "「使用情况访问」已授权，切出游戏时悬浮层会自动收起"
             return
         }
-        btnForgetPackages.visibility = View.GONE
         // 优先带 package 定位到本应用那一项（部分 ROM 支持），
         // 不支持时再退回整个列表；应用能出现在列表里靠的是
         // AndroidManifest 里的 PACKAGE_USAGE_STATS 声明。
@@ -534,43 +643,12 @@ class MainActivity : Activity() {
         for (intent in candidates) {
             try {
                 startActivity(intent)
-                status.text = "请在列表里找到「天天象棋助手」并打开「使用情况访问」，返回即生效"
+                status.text = "请在列表里找到「天天象棋助手」并打开「使用情况访问」"
                 return
             } catch (t: Throwable) {
                 // 试下一个
             }
         }
-        status.text = "无法打开使用情况访问设置，请在系统设置里手动搜索「使用情况访问」"
-    }
-
-    private fun grabOnce() {
-        val svc = ScreenCaptureService.instance
-        if (svc == null) {
-            status.text = "请先「开始抓屏」并允许录屏"
-            return
-        }
-        status.text = "正在抓取画面…"
-        Thread {
-            val bmp: Bitmap? = svc.captureFrame()
-            runOnUiThread {
-                if (bmp == null) {
-                    status.text = "抓帧失败：${svc.lastError ?: "未知原因"}"
-                    return@runOnUiThread
-                }
-                preview.setImageBitmap(bmp)
-
-                val dir = getExternalFilesDir(null) ?: filesDir
-                val file = File(dir, "capture-${System.currentTimeMillis()}.png")
-                try {
-                    FileOutputStream(file).use {
-                        bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
-                    }
-                    status.text = "已抓取 ${bmp.width}×${bmp.height}\n$file"
-                    Toast.makeText(this, "已保存截图", Toast.LENGTH_SHORT).show()
-                } catch (t: Throwable) {
-                    status.text = "保存失败：${t.message}"
-                }
-            }
-        }.start()
+        status.text = "无法打开使用情况访问设置，请在系统设置里手动搜索"
     }
 }

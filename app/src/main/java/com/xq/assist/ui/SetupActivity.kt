@@ -7,8 +7,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.xq.assist.capture.Calibration
@@ -31,11 +31,13 @@ class SetupActivity : Activity() {
 
     private lateinit var view: CalibrationView
     private lateinit var status: TextView
-    private lateinit var btnGrab: Button
-    private lateinit var btnSave: Button
-    private lateinit var btnRefine: Button
-    private lateinit var btnReset: Button
-    private lateinit var btnCancelRefine: Button
+    private lateinit var stepChip: TextView
+    private lateinit var btnGrab: TextView
+    private lateinit var btnSave: TextView
+    private lateinit var btnRefine: TextView
+    private lateinit var btnReset: TextView
+    private lateinit var btnCancelRefine: TextView
+    private lateinit var secondaryBar: LinearLayout
 
     private var templates: TemplateSet? = null
     private var refining = false
@@ -52,7 +54,7 @@ class SetupActivity : Activity() {
         override fun run() {
             if (!refining) return
             val seconds = ((SystemClock.elapsedRealtime() - refineStarted) / 1000).toInt()
-            status.text = "正在自动微调定标… 已用 ${seconds}s（可先保存当前网格）"
+            status.text = "正在自动微调… 已用 ${seconds}s；当前网格随时可以先保存"
             ui.postDelayed(this, 1000)
         }
     }
@@ -66,89 +68,146 @@ class SetupActivity : Activity() {
             when {
                 cal == null -> {
                     ui.removeCallbacks(tick)
-                    status.text = "点棋盘【左上角】的交叉点"
+                    setStep("①", "点棋盘【左上角】的交叉点")
                 }
                 autoRefine -> {
-                    status.text = "已选两点，正在自动微调…"
+                    setStep("②", "两点已定，正在自动微调…")
                     refineAsync(cal, pickGeneration)
                 }
                 else -> {
                     // 手动拖动：停掉耗时提示，后台那次精修的结果会被丢弃
                     ui.removeCallbacks(tick)
-                    status.text = "已手动调整；可直接保存，或点「自动微调」重新对齐"
+                    setStep("③", "已手动调整；可直接保存，或重新自动微调")
                 }
             }
         }
 
-        status = TextView(this).apply {
-            text = "正在抓取画面…"
-            textSize = 14f
-            setTextColor(Color.parseColor("#3A352E"))
-            setPadding(24, 12, 24, 12)
+        setContentView(build())
+    }
+
+    // ------------------------------------------------------------------ 布局
+
+    private fun build(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.BG)
         }
 
-        btnGrab = Button(this).apply {
-            text = "重新抓取"
-            setOnClickListener { capture() }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Design.dp(this@SetupActivity, 8f),
+                Design.dp(this@SetupActivity, 8f),
+                Design.dp(this@SetupActivity, 16f),
+                Design.dp(this@SetupActivity, 4f))
         }
-        btnRefine = Button(this).apply {
-            text = "自动微调"
-            isEnabled = false
+        header.addView(Design.chip(this, "‹ 返回").apply {
+            setOnClickListener { finish() }
+        })
+        header.addView(Design.title(this, "校准棋盘", 18f).apply {
+            setPadding(Design.dp(this@SetupActivity, 12f), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        stepChip = TextView(this).apply {
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(Palette.ACCENT_DEEP)
+            background = Design.rounded(this@SetupActivity, Palette.ACCENT_WASH, 999f)
+            setPadding(Design.dp(this@SetupActivity, 11f), Design.dp(this@SetupActivity, 5f),
+                Design.dp(this@SetupActivity, 11f), Design.dp(this@SetupActivity, 5f))
+        }
+        header.addView(stepChip)
+        root.addView(header)
+
+        status = TextView(this).apply {
+            text = "正在抓取画面…"
+            textSize = 12.5f
+            setTextColor(Palette.INK_SOFT)
+            setPadding(Design.dp(this@SetupActivity, 20f), 0,
+                Design.dp(this@SetupActivity, 20f), Design.dp(this@SetupActivity, 10f))
+        }
+        root.addView(status)
+
+        // 棋盘画面占据主要空间，操作全部沉到底部。
+        val frameHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(Design.dp(this@SetupActivity, 12f), 0,
+                Design.dp(this@SetupActivity, 12f), 0)
+            addView(view, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+            ))
+        }
+        view.setBackgroundColor(Palette.CANVAS)
+        root.addView(frameHost, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
+        ))
+
+        val actions = buildActions()
+        root.addView(actions)
+        // 底部操作条贴着导航栏，内边距要补到它身上，而不是留一条背景色带。
+        Design.padForSystemBars(root, padBottom = false)
+        Design.padBottomInset(actions)
+        return root
+    }
+
+    private fun buildActions(): View {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.SURFACE)
+            setPadding(Design.dp(this@SetupActivity, 16f),
+                Design.dp(this@SetupActivity, 12f),
+                Design.dp(this@SetupActivity, 16f),
+                Design.dp(this@SetupActivity, 12f))
+        }
+
+        // 次级操作收成一行小胶囊，主操作单独一行占满宽度。
+        secondaryBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        btnGrab = Design.chip(this, "重新抓取").apply { setOnClickListener { capture() } }
+        btnRefine = Design.chip(this, "自动微调").apply {
             setOnClickListener {
                 val cal = view.calibration ?: return@setOnClickListener
                 pickGeneration++
                 refineAsync(cal, pickGeneration)
             }
         }
-        btnReset = Button(this).apply {
-            text = "重选"
+        btnReset = Design.chip(this, "重选").apply {
             setOnClickListener {
                 pickGeneration++
                 ui.removeCallbacks(tick)
                 view.resetPicks()
-                status.text = "点棋盘【左上角】的交叉点"
+                setStep("①", "点棋盘【左上角】的交叉点")
             }
         }
-        btnCancelRefine = Button(this).apply {
-            text = "取消微调"
-            isEnabled = false
+        btnCancelRefine = Design.chip(this, "取消微调", filled = true).apply {
+            visibility = View.GONE
             setOnClickListener {
                 refineCancelled = true
-                isEnabled = false
+                visibility = View.GONE
                 status.text = "正在取消自动微调…（当前网格保持不变）"
             }
         }
-        btnSave = Button(this).apply {
-            text = "保存定标"
-            setOnClickListener { save() }
+        for (chip in listOf(btnGrab, btnRefine, btnReset, btnCancelRefine)) {
+            secondaryBar.addView(chip, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = Design.dp(this@SetupActivity, 8f) })
         }
+        panel.addView(secondaryBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = Design.dp(this@SetupActivity, 10f) })
 
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnGrab)
-            addView(btnRefine)
-            addView(btnReset)
-        }
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            addView(btnCancelRefine)
-            addView(btnSave)
-        }
+        btnSave = Design.button(this, "保存定标").apply { setOnClickListener { save() } }
+        panel.addView(btnSave, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        return panel
+    }
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#2B2926"))
-            addView(status)
-            addView(row)
-            addView(row2)
-            addView(
-                view,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
-            )
-        }
-        setContentView(root)
+    private fun setStep(marker: String, text: String) {
+        stepChip.text = marker
+        status.text = text
     }
 
     override fun onResume() {
@@ -166,7 +225,7 @@ class SetupActivity : Activity() {
     private fun capture() {
         val service = ScreenCaptureService.instance
         if (service == null) {
-            status.text = "请先回主界面点「开始抓屏」并允许录屏"
+            status.text = "请先回主界面「开始抓屏」并允许录屏"
             return
         }
         status.text = "正在抓取画面…"
@@ -178,7 +237,8 @@ class SetupActivity : Activity() {
                 } else {
                     view.bitmap = bmp
                     btnRefine.isEnabled = false
-                    status.text = "点棋盘【左上角】的交叉点"
+                    btnRefine.alpha = 0.45f
+                    setStep("①", "点棋盘【左上角】的交叉点")
                 }
             }
         }.start()
@@ -198,10 +258,10 @@ class SetupActivity : Activity() {
         refining = true
         refineCancelled = false
         refineStarted = SystemClock.elapsedRealtime()
-        btnGrab.isEnabled = false
-        btnRefine.isEnabled = false
-        btnReset.isEnabled = false
-        btnCancelRefine.isEnabled = true
+        disable(btnGrab, true)
+        disable(btnRefine, true)
+        disable(btnReset, true)
+        btnCancelRefine.visibility = View.VISIBLE
         // 保存不禁用：用户随时可以把当前网格定下来
         ui.post(tick)
 
@@ -228,17 +288,17 @@ class SetupActivity : Activity() {
             runOnUiThread {
                 refining = false
                 ui.removeCallbacks(tick)
-                btnGrab.isEnabled = true
-                btnRefine.isEnabled = true
-                btnReset.isEnabled = true
-                btnCancelRefine.isEnabled = false
+                disable(btnGrab, false)
+                disable(btnRefine, false)
+                disable(btnReset, false)
+                btnCancelRefine.visibility = View.GONE
 
                 // 期间用户重选/拖动/保存过：丢弃这次结果，不要把界面改回去
                 if (generation != pickGeneration) return@runOnUiThread
 
                 val r = result
                 if (r == null) {
-                    status.text = "自动微调失败：${error ?: "未知原因"}；保留你点的两点，可直接保存"
+                    setStep("!", "自动微调失败：${error ?: "未知原因"}；可保留两点直接保存")
                     return@runOnUiThread
                 }
                 // 先取到局部变量：r.reason 是跨模块的 public 属性，
@@ -246,18 +306,22 @@ class SetupActivity : Activity() {
                 val reason = r.reason
                 if (reason == null) {
                     view.applyCalibration(r.calibration)
-                    status.text = "自动微调完成，网格已对齐；点「保存定标」"
+                    setStep("✓", "网格已对齐，点「保存定标」")
                 } else if (reason.startsWith("已取消")) {
-                    status.text = "已取消自动微调；当前网格保持不变，可直接保存"
+                    setStep("③", "已取消自动微调；当前网格不变，可直接保存")
                 } else {
                     // 精修未达标时**绝对不能**改网格：它会收敛到「整体错一行」
                     // 的候选（棋子还在、但都标错行，红帅/黑将随之消失），
                     // 应用后就会表现成「红方死局」。
-                    status.text = "自动微调未达标（$reason），保留你点的两点；" +
-                        "可直接保存，或重选两点再试"
+                    setStep("!", "微调未达标（$reason），保留你点的两点")
                 }
             }
         }.start()
+    }
+
+    private fun disable(target: TextView, disabled: Boolean) {
+        target.isEnabled = !disabled
+        target.alpha = if (disabled) 0.4f else 1f
     }
 
     private fun save() {
@@ -273,7 +337,6 @@ class SetupActivity : Activity() {
         // 切游戏就不用重新标了。
         val source = SettingsStore.load(this).gameSource
         CalibrationStore(this).save(cal.withGame(source))
-        status.text = "定标已保存（${source.label}）"
         finish()
     }
 }
