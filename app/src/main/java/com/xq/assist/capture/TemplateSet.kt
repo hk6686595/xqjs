@@ -149,9 +149,6 @@ class TemplateSet private constructor(
         return pieces to merged
     }
 
-    /** 按兵种合并的 NCC 得分（红黑同兵种取最大），供概率融合使用。 */
-    fun typeScores(patch: FloatArray): Map<Int, Float> = scoreAll(patch).second
-
     /**
      * 模板匹配，返回 (棋子码, 置信度, 次优棋子码)。
      *

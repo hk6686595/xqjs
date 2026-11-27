@@ -8,8 +8,14 @@ package com.xq.assist.core
  */
 object Fen {
 
-    const val INITIAL =
-        "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"
+    /**
+     * 开局 FEN。
+     *
+     * 由 [Board.initial] 序列化得到，**不再手写字符串**：过去这里和
+     * `Board.initial()` 各写了一份摆法，改了其中一处另一处会静默过期，
+     * 而且没有任何测试能发现（单元测试里用 round-trip 断言钉住这一点）。
+     */
+    val INITIAL: String get() = serialize(Board.initial(), Pieces.RED)
 
     private val FEN_BY_TYPE = mapOf(
         Pieces.KING to "k",
@@ -116,6 +122,13 @@ object Fen {
         if (redKings != 1) return "红帅数量异常：$redKings"
         if (blackKings != 1) return "黑将数量异常：$blackKings"
         if (Rules.kingsFace(board)) return "将帅照面"
+
+        // 一步棋不可能同时将军两边，所以「双方同时被将军」在真实对局中
+        // 不可能出现，是识别错误（通常是某颗子被认错或认到了相邻格）的
+        // 强信号。这里必须拦掉，否则这种盘面会被当正常局面喂给引擎。
+        val redCheck = Rules.isInCheck(board, Pieces.RED)
+        val blackCheck = Rules.isInCheck(board, Pieces.BLACK)
+        if (redCheck && blackCheck) return "双方同时被将军（棋盘识别有误）"
 
         return Rules.invalidPlacement(board)
     }

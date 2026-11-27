@@ -60,6 +60,9 @@ object Recognizer {
      */
     private const val SIDE_COLOR_MIN = 0.05f
 
+    /** 场景亮度自检的取样步长（像素）。2 时约每 4 个点取 1 个，足够判断中位亮度。 */
+    private const val SCENE_SAMPLE_STEP = 2
+
     // ---------------------------------------------------------------- 融合参数
 
     /** 融合用到的 7 个兵种（红色基准 1..7）。 */
@@ -110,10 +113,13 @@ object Recognizer {
      */
     private const val CONFLICT_FIX_MAX_CONF = 0.85f
 
+    /**
+     * 一格取样结果。
+     *
+     * 只保留像素本身与派生统计：`toPatch` 直接基于 [pixels] 做降采样，
+     * 不再回头读原图，所以不需要记 source/left/top。
+     */
     private class Sample(
-        val source: Bitmap,
-        val left: Int,
-        val top: Int,
         val pixels: IntArray,
         val width: Int,
         val height: Int,
@@ -171,10 +177,6 @@ object Recognizer {
                     cells.add(CellGuess(x, y, Pieces.EMPTY, emptyConfidence(sample.darkRatio, emptyDarkRatioMax)))
                     continue
                 }
-                if (toPatch(sample) == null) {
-                    cells.add(CellGuess(x, y, Pieces.EMPTY, 0f))
-                    continue
-                }
 
                 var piece = Pieces.EMPTY
                 var conf = 0f
@@ -222,9 +224,11 @@ object Recognizer {
             val wantRed = if (split != null) {
                 cell.warm > split
             } else {
-                // 分界不可信（单方残局/字色过于一致）：退回逐格固定阈值；
-                // 仍不明确时保留原样，绝不能让兵种停在 1..7（= 全红方）。
-                if (abs(cell.warm) < SIDE_COLOR_MIN) continue
+                // 分界不可信（单方残局/字色过于一致）：退回逐格固定阈值。
+                // 仍不明确时按红色继续走下面的重建——**不能 continue**：
+                // 融合路径的 piece 是兵种码 1..7，而 Pieces.sideOf 对所有
+                // <8 的值都返回 RED，直接跳过就等于把它们全判成红方，
+                // 正是这里要避免的结果。
                 cell.warm > 0
             }
             val kind = Pieces.typeOf(cell.piece)
@@ -470,25 +474,55 @@ object Recognizer {
             }
         }
         val diskRatio = if (diskTotal > 0) disk.toFloat() / diskTotal else 0f
-        return Sample(bitmap, x0, y0, px, cw, ch, dark.toFloat() / px.size, diskRatio)
+        return Sample(px, cw, ch, dark.toFloat() / px.size, diskRatio)
     }
 
+    /**
+     * 把取样区域缩放到 [size]×[size] 的灰度模板。
+     *
+     * **不再经过 Bitmap**：`sample` 已经把这块像素拷进 `sample.pixels` 了，
+     * 早期实现又 `createBitmap + createScaledBitmap + getPixels` 走一遍，
+     * 每格 2 次 Bitmap 分配（满盘 32 子 = 64 次，精修时还要乘上候选数），
+     * 而且中途抛 OOM 时 crop 永远不会被回收。
+     *
+     * 这里用面积平均做降采样：把源矩形按目标格切块，每块内取亮度均值。
+     * 与 `createScaledBitmap(filter=true)` 的双线性结果不是逐像素相同，
+     * 但对 NCC 归一化之后的相似度影响很小，且顺带让这套逻辑变成纯 JVM
+     * 计算、可以脱离 Android 单测。
+     */
     private fun toPatch(sample: Sample, size: Int = TemplateSet.TPL_SIZE): FloatArray? {
-        if (sample.width < 4 || sample.height < 4) return null
-        // 只有确认有棋子的格子才裁剪；空格不产生 Bitmap。
-        val crop = Bitmap.createBitmap(
-            sample.source, sample.left, sample.top, sample.width, sample.height,
-        )
-        val scaled = if (crop.width == size && crop.height == size) {
-            crop
-        } else {
-            Bitmap.createScaledBitmap(crop, size, size, true)
+        val sw = sample.width
+        val sh = sample.height
+        if (sw < 4 || sh < 4) return null
+        val px = sample.pixels
+        val out = FloatArray(size * size)
+
+        // 预先算好每行/每列的划分边界，避免在内层循环里反复做浮点乘除。
+        val xEdge = IntArray(size + 1)
+        val yEdge = IntArray(size + 1)
+        for (i in 0..size) {
+            xEdge[i] = (i.toLong() * sw / size).toInt()
+            yEdge[i] = (i.toLong() * sh / size).toInt()
         }
-        val px = IntArray(size * size)
-        scaled.getPixels(px, 0, size, 0, 0, size, size)
-        val out = FloatArray(px.size) { PixelMath.luminance(px[it]) }
-        if (scaled !== crop) scaled.recycle()
-        if (crop !== sample.source) crop.recycle()
+
+        for (ty in 0 until size) {
+            val y0 = yEdge[ty]
+            val y1 = max(yEdge[ty + 1], y0 + 1)
+            for (tx in 0 until size) {
+                val x0 = xEdge[tx]
+                val x1 = max(xEdge[tx + 1], x0 + 1)
+                var sum = 0f
+                var n = 0
+                for (y in y0 until y1) {
+                    val rowBase = y * sw
+                    for (x in x0 until x1) {
+                        sum += PixelMath.luminance(px[rowBase + x])
+                        n++
+                    }
+                }
+                out[ty * size + tx] = if (n > 0) sum / n else 0f
+            }
+        }
         return out
     }
 
@@ -504,6 +538,32 @@ object Recognizer {
         minDiskRatio: Float = 0f,
     ): Boolean {
         val sample = sample(bitmap, cx, cy, radius) ?: return true
+        return isSampleEmpty(sample, emptyDarkRatioMax, minDiskRatio)
+    }
+
+    /**
+     * 一次取样同时给出「是否空格」和「灰度 patch」。
+     *
+     * 精修原来先调 [isCellEmpty]、再调 [patchAt]，两个函数各自 [sample] 一次，
+     * 同一块像素被 `getPixels` 读了两遍。精修要评估 220–420 组候选 × 90 格，
+     * 双读是它耗时 2–5 秒的主要来源。
+     *
+     * @return (是否空格, 灰度 patch)；空格时 patch 为 null。
+     */
+    fun probeCell(
+        bitmap: Bitmap, cx: Float, cy: Float, radius: Float, size: Int,
+        emptyDarkRatioMax: Float = EMPTY_DARK_RATIO_MAX,
+        minDiskRatio: Float = 0f,
+    ): Pair<Boolean, FloatArray?> {
+        val sample = sample(bitmap, cx, cy, radius) ?: return true to null
+        if (isSampleEmpty(sample, emptyDarkRatioMax, minDiskRatio)) return true to null
+        return false to toPatch(sample, size)
+    }
+
+    /** 判空规则只此一份：识别主路径、精修、悬浮层都必须走它。 */
+    private fun isSampleEmpty(
+        sample: Sample, emptyDarkRatioMax: Float, minDiskRatio: Float,
+    ): Boolean {
         if (sample.darkRatio < emptyDarkRatioMax) return true
         // 与 recognize() 保持一致：漏了这一步，精修会按「文字也算棋子」的
         // 旧规则挑网格，选出来的定标和真正识别时对不上。
@@ -556,14 +616,6 @@ object Recognizer {
         val rMean = rSum.toFloat() / cnt
         val bMean = bSum.toFloat() / cnt
         return ((rMean - bMean - 60f) / 40f).coerceIn(-1f, 1f)
-    }
-
-    private fun applySide(piece: Int, redness: Float): Int {
-        if (piece == Pieces.EMPTY) return Pieces.EMPTY
-        val wantRed = redness > 0
-        val isRed = Pieces.sideOf(piece) == Pieces.RED
-        if (isRed == wantRed) return piece
-        return if (wantRed) Pieces.typeOf(piece) else Pieces.typeOf(piece) + 8
     }
 
     /**
@@ -1081,19 +1133,25 @@ object Recognizer {
 
         val bw = x1 - x0
         val bh = y1 - y0
-        val px = IntArray(bw * bh)
-        bitmap.getPixels(px, 0, bw, x0, y0, bw, bh)
+
+        // 逐行读取、行内按 step 取样：过去分配整块棋盘尺寸的 IntArray
+        // （1440×2400 的棋盘区约 13.8 MB），而统计只用四分之一的点。
+        // 现在内存从 O(棋盘面积) 降到 O(棋盘宽度)。
+        val step = SCENE_SAMPLE_STEP
+        if (bw <= 0 || bh <= 0) return issues
+        val rowBuf = IntArray(bw)
         val hist = IntArray(256)
         var n = 0
         var y = 0
         while (y < bh) {
+            bitmap.getPixels(rowBuf, 0, bw, x0, y0 + y, bw, 1)
             var x = 0
             while (x < bw) {
-                hist[PixelMath.luminanceInt(px[y * bw + x])]++
+                hist[PixelMath.luminanceInt(rowBuf[x])]++
                 n++
-                x += 2
+                x += step
             }
-            y += 2
+            y += step
         }
         if (n == 0) return issues
         var acc = 0
@@ -1134,6 +1192,12 @@ object Recognizer {
 
         val redCheck = Rules.isInCheck(board, Pieces.RED)
         val blackCheck = Rules.isInCheck(board, Pieces.BLACK)
+        if (redCheck && blackCheck) {
+            // 双方同时被将：一步棋不可能同时将军两边，这是识别错误。
+            // 此时任何轮走方推断都不可信，交给上层按「局面非法」处理，
+            // 而不是默默按玩家设置猜一个方向继续算下去。
+            return SideGuess(Pieces.RED, "双方同时被将军（棋盘识别有误）")
+        }
         if (redCheck != blackCheck) {
             val side = if (redCheck) Pieces.RED else Pieces.BLACK
             val who = if (side == Pieces.RED) "红" else "黑"

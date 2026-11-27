@@ -26,16 +26,6 @@ data class AnalysisSettings(
     val gameSource: GameSource = GameSource.TIAN_TIAN,
     /** 使用哪个引擎做分析。 */
     val engineKind: EngineKind = EngineKind.PIKAFISH,
-    /**
-     * 「自动收起」认可的前台包名，按 [GameSource.key] 分别记录。
-     *
-     * 为什么不只用 GameSource.packageNames：渠道包太多（OPPO/Huawei/小米/
-     * TapTap… 各不相同），写死的清单一旦漏了某个变体，现象就是「切出去会
-     * 收起、切回游戏再也不显示」——因为切回来时前台包名不在清单里，被判成
-     * 「不在游戏」继续收起。所以清单之外再加一层**实测自动学习**：每次在
-     * 游戏里成功分析出棋盘后，把当时的前台包名记下来，两条路互为兜底。
-     */
-    val learnedGamePackages: Map<String, String> = emptyMap(),
 ) {
     fun effectiveThreads(): Int =
         if (threads > 0) threads.coerceIn(1, 8)

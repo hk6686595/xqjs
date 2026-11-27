@@ -37,13 +37,13 @@ object CalibrationRefiner {
      * fastAlignment），逐个透传参数会把 8 个私有函数的签名都改一遍。
      * 精修本身是单线程串行的，用 ThreadLocal 传这一个数值最省事。
      */
-    private val emptyThreshold = ThreadLocal.withInitial { 0.08f }
+    private val emptyThreshold = ThreadLocal.withInitial<Float> { 0.08f }
 
     /** 当前精修使用的取样半径（必须与切模板时一致，见 GameSource.sampleRadius）。 */
-    private val sampleRadius = ThreadLocal.withInitial { 0.34f }
+    private val sampleRadius = ThreadLocal.withInitial<Float> { 0.34f }
 
     /** 当前精修对应的游戏来源；判空/取样/融合参数全部由它带出。 */
-    private val source = ThreadLocal.withInitial { GameSource.TIAN_TIAN }
+    private val source = ThreadLocal.withInitial<GameSource> { GameSource.TIAN_TIAN }
 
     private class Evaluation(
         val count: Int,
@@ -298,10 +298,8 @@ object CalibrationRefiner {
             recognition.issues.isNotEmpty() -> recognition.issues.first()
             count < 3 -> "只识别出 $count 个棋子"
             !Fen.isPlayablePosition(recognition.board) -> "局面非法（缺将/帅或将帅照面）"
-            !Rules.hasLegalMoves(recognition.board, recognition.sideToMove) ->
-                "轮走方没有合法着法"
             mean < REFINE_MIN_CONF || low > 0 ->
-                "网格还没真正对齐（平均置信度 ${String.format("%.2f", mean)}、低置信 $low 格）"
+                "网格还没真正对齐（平均置信度 ${String.format(java.util.Locale.US, "%.2f", mean)}、低置信 $low 格）"
             else -> null
         }
         return Evaluation(count, mean, low, quality, reason, calibration)
@@ -324,12 +322,14 @@ object CalibrationRefiner {
         for (y in 0 until Board.ROWS) {
             for (x in 0 until Board.COLS) {
                 val (cx, cy) = calibration.point(x, y, w, h)
-                if (Recognizer.isCellEmpty(
-                        image, cx, cy, radius, emptyThreshold.get(),
-                        if (source.get().requireWarmDisk) source.get().minDiskRatio else 0f,
-                    )
-                ) continue
-                val patch = Recognizer.patchAt(image, cx, cy, radius, size) ?: continue
+                // 一次取样同时拿到判空结果与灰度 patch：过去 isCellEmpty 和
+                // patchAt 各调一次 sample()，同一块像素被读两遍。
+                val (empty, patch) = Recognizer.probeCell(
+                    image, cx, cy, radius, size,
+                    emptyThreshold.get(),
+                    if (source.get().requireWarmDisk) source.get().minDiskRatio else 0f,
+                )
+                if (empty || patch == null) continue
                 sum += templates.fastBestScore(patch)
                 count++
             }

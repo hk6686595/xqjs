@@ -46,6 +46,9 @@ object CalibrationPicker {
     ): List<Candidate> {
         val out = ArrayList<Candidate>(calibrations.size)
         for (calibration in calibrations) {
+            // 必须保留场景检查：OverlayService 用这里的 issues 做「偏暗/遮挡」
+            // 提前阻断（精修也救不回被弹窗压暗的画面，不该白跑 8 秒）。
+            // 关掉它会让那条阻断静默失效。
             val recognition = source.recognize(
                 image, calibration, templates, playerSide, forcedSide,
             )

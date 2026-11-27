@@ -40,7 +40,10 @@ object Notation {
         val number = if (action == "平" || !isLinear) toCol else
             kotlin.math.abs(move.toY - move.fromY)
 
-        // 同列同类棋子的 前/中/后（基于落子前的棋盘）
+        // 同列同类棋子的 前/中/后（基于落子前的棋盘）。
+        //
+        // 车/马/炮/士/象同列最多 2 个，只有兵/卒会超过 3 个：4 个同列时
+        // 中间两位若都写「中」，记谱就失去区分度（标准写法是 前/二/三/后）。
         val sameColumn = ArrayList<Int>()
         for (y in 0 until Board.ROWS) {
             val other = board.at(move.fromX, y)
@@ -51,10 +54,14 @@ object Notation {
             sameColumn.sort()
             val ordered = if (red) sameColumn else sameColumn.reversed()
             val rank = ordered.indexOf(move.fromY)
-            prefix = when (rank) {
-                0 -> "前"
-                ordered.size - 1 -> "后"
-                else -> "中"
+            val last = ordered.size - 1
+            prefix = when {
+                // 只有两个时用「前/后」，三个时用「前/中/后」，
+                // 四个及以上中间位用序数（二、三……）区分。
+                rank == 0 -> "前"
+                rank == last -> "后"
+                ordered.size == 3 -> "中"
+                else -> num(rank + 1)
             }
         } else {
             prefix = ""

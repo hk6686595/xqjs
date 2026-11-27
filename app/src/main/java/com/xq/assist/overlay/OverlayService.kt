@@ -619,6 +619,9 @@ class OverlayService : Service() {
         if (!EngineHolder.isAvailable(this, settings.engineKind)) {
             toast(
                 when {
+                    // 优先用预热时真正捕获到的原因（exec 失败 / 握手超时等），
+                    // 而不是一律让用户去「下载权重」。
+                    EngineHolder.lastWarmUpError != null -> EngineHolder.lastWarmUpError!!
                     settings.engineKind.needsNnue -> warmUpError ?: "请先在主界面「下载权重」"
                     settings.engineKind.key == "eleeye" -> "象眼原生库加载失败（ABI 不支持）"
                     else -> "「${settings.engineKind.label}」在当前设备不可用" +
@@ -950,9 +953,15 @@ class OverlayService : Service() {
                     perspective,
                 )
                 val notation = move?.let { Notation.notate(result.board, it) }
+                // 引擎自己报的失败原因必须显示出来。早期这里完全不读
+                // engineResult.error，七种失败（未加载权重/超时/局面被拒/
+                // 进程已退出/无响应……）全部被压成一句「引擎未给出着法」，
+                // 用户根本没法判断该去做什么。
+                val engineError = engineResult.error
                 val notice = when {
                     illegalBest -> "引擎着法不在合法着法内，已忽略"
                     result.issues.isNotEmpty() -> result.issues.first()
+                    notation == null && engineError != null -> "引擎失败：$engineError"
                     notation == null -> "引擎未给出着法"
                     else -> null
                 }

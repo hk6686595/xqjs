@@ -56,3 +56,9 @@ android {
         }
     }
 }
+
+dependencies {
+    // 规则内核（Rules/Fen/Iccs/Notation）是纯 Kotlin 逻辑，跑在 JVM 上即可，
+    // 不需要 Robolectric 或设备。
+    testImplementation("junit:junit:4.13.2")
+}

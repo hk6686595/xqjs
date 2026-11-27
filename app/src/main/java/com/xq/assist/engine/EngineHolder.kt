@@ -1,6 +1,7 @@
 package com.xq.assist.engine
 
 import android.content.Context
+import android.util.Log
 import java.io.File
 
 /**
@@ -19,14 +20,32 @@ object EngineHolder {
         val hashMb: Int,
     )
 
-    @Volatile
-    private var engine: AnalysisEngine? = null
+    /**
+     * 引擎实例与其配置。
+     *
+     * 两者放在**同一个不可变对象**里，用一个 @Volatile 字段发布。
+     * 早期是两个独立的 @Volatile 字段，快速路径「先读 engine、再读 config」
+     * 之间没有原子性：线程 A 可能读到旧的 engine、却读到新的 config，
+     * 于是把已经被 close 掉的实例当成可用的返回出去，后续 analyse 会在
+     * 那个实例上重新 start 一个不再被任何人持有的进程（进程泄漏）。
+     */
+    private data class Held(val engine: AnalysisEngine, val config: Config)
 
     @Volatile
-    private var config: Config? = null
+    private var held: Held? = null
+
+    /**
+     * 最近一次预热失败的原因。
+     *
+     * 早期 `warmUp` 用 `runCatching` 把启动失败整个吞掉，于是对话框里
+     * 永远拿不到真实原因，用户看到的只是「请先下载权重」这种误导文案。
+     */
+    @Volatile
+    var lastWarmUpError: String? = null
+        private set
 
     /** 当前生效的引擎；未创建时返回 null。 */
-    val current: AnalysisEngine? get() = engine
+    val current: AnalysisEngine? get() = held?.engine
 
     fun get(
         context: Context,
@@ -38,18 +57,15 @@ object EngineHolder {
             hashMb = settings.hashMb,
         )
 
-        engine?.let { current ->
-            if (config == desired) return current
-        }
+        // 快速路径：一次读取，engine 与 config 必然是同一次发布的配对。
+        held?.let { if (it.config == desired) return it.engine }
 
         synchronized(this) {
-            val existing = engine
-            if (existing != null && config == desired) return existing
-            existing?.close()
+            held?.let { if (it.config == desired) return it.engine }
+            held?.engine?.close()
 
             val created = create(context.applicationContext, desired)
-            engine = created
-            config = desired
+            held = Held(created, desired)
             return created
         }
     }
@@ -93,9 +109,28 @@ object EngineHolder {
 
     /** 后台预热：启动进程并加载权重，避免第一次点「分」等 1–3 秒。 */
     fun warmUp(context: Context, settings: AnalysisSettings = SettingsStore.load(context)) {
-        if (!isAvailable(context, settings.engineKind)) return
+        if (!isAvailable(context, settings.engineKind)) {
+            lastWarmUpError = when {
+                settings.engineKind.needsNnue -> "缺少 NNUE 权重"
+                else -> "「${settings.engineKind.label}」在当前设备不可用"
+            }
+            return
+        }
         val target = get(context, settings)
-        if (!target.isReady()) runCatching { target.warmUp() }
+        if (target.isReady()) {
+            lastWarmUpError = null
+            return
+        }
+        // 不再静默吞掉：启动失败（缺二进制 / exec 失败 / 握手超时）必须能被
+        // 界面拿到，否则用户只会看到「请先下载权重」这种与真实原因无关的提示。
+        try {
+            target.warmUp()
+            lastWarmUpError = null
+        } catch (t: Throwable) {
+            val reason = t.message ?: t.javaClass.simpleName
+            lastWarmUpError = reason
+            Log.w("XqEngine", "warm-up failed: $reason", t)
+        }
     }
 
     /** 引擎异常退出后重建。 */
@@ -104,18 +139,16 @@ object EngineHolder {
         settings: AnalysisSettings = SettingsStore.load(context),
     ): AnalysisEngine {
         synchronized(this) {
-            engine?.close()
-            engine = null
-            config = null
+            held?.engine?.close()
+            held = null
         }
         return get(context, settings)
     }
 
     fun close() {
         synchronized(this) {
-            engine?.close()
-            engine = null
-            config = null
+            held?.engine?.close()
+            held = null
         }
     }
 }
