@@ -43,6 +43,16 @@ object LiveTracker {
     private const val TWO_PLY_BUDGET = 4_000
     private const val TWO_PLY_TIME_NS = 120_000_000L
 
+    /**
+     * 三层搜索：只在「画面明显已经过去好几手」时启用。
+     *
+     * 典型场景是切出去回微信再切回来、或开局的连续快走；两层够不到，但用户
+     * 完全不想为此点「分」重新识别。三层只做「每层起点必须按画面空出来」的
+     * 强剪枝，配合硬时间上限，保证不会拖慢实时轮询。
+     */
+    private const val THREE_PLY_TIME_NS = 180_000_000L
+    private const val THREE_PLY_BUDGET = 900
+
     /** 一枚棋子的参考：字形指纹 + 字色暖度（区分红黑同形字）。 */
     class Ref(val shape: FloatArray, val warm: Float)
 
@@ -56,7 +66,33 @@ object LiveTracker {
     class Refs(val byCode: Map<Int, List<Ref>>) {
         val codes: IntArray = byCode.keys.toIntArray()
         val isEmpty: Boolean get() = byCode.isEmpty()
+
+        /**
+         * 补充一份参考（同一棋子码最多留 [MAX_REFS_PER_CODE] 份）。
+         *
+         * 后半盘的光照、遮挡与开局不同，多留几份参考能让字形的比对更宽容；
+         * 但也不能无限增长，否则单格比对会变慢。
+         */
+        fun withSample(piece: Int, sample: Ref): Refs {
+            val existing = byCode[piece]
+            if (existing == null) {
+                val map = LinkedHashMap(byCode)
+                map[piece] = listOf(sample)
+                return Refs(map)
+            }
+            if (existing.size >= MAX_REFS_PER_CODE) return this
+            // 已经和现有参考几乎一样就不重复占用名额。
+            for (ref in existing) {
+                val s = Recognizer.signatureSimilarity(ref.shape, sample.shape)
+                if (s >= 0.98f) return this
+            }
+            val map = LinkedHashMap(byCode)
+            map[piece] = existing + sample
+            return Refs(map)
+        }
     }
+
+    private const val MAX_REFS_PER_CODE = 3
 
     /** 判定结果：这一帧相对 [board] 发生了哪些着法；空列表表示没走子。 */
     class Located(val moves: List<Move>, val score: Float)
@@ -80,9 +116,8 @@ object LiveTracker {
             val piece = board.at(i)
             if (piece == Pieces.EMPTY) continue
             val cell = probe.cells[toDisplay(i, flipped)] ?: continue
-            val list = map.getOrPut(piece) { ArrayList(2) }
-            // 同码棋子最多留 2 份参考，够用又不浪费。
-            if (list.size < 2) list.add(Ref(cell.signature, cell.warm))
+            val list = map.getOrPut(piece) { ArrayList(MAX_REFS_PER_CODE) }
+            if (list.size < MAX_REFS_PER_CODE) list.add(Ref(cell.signature, cell.warm))
         }
         return Refs(map)
     }
@@ -151,10 +186,74 @@ object LiveTracker {
             }
         }
 
+        // 两层仍解释不了：多半是切出去又回来、或开局快走了好几手。用三层
+        // 兜一次，让跟踪自己追上，而不是让用户点「分」重新识别。
+        if (bestScore < MATCH_ACCEPT || bestScore - second < MARGIN_MIN) {
+            val three = searchThreePly(evaluator, board)
+            if (three != null && three.value > bestScore) {
+                second = maxOf(second, bestScore)
+                bestScore = three.value
+                best = three.moves
+            }
+        }
+
         if (best.isEmpty()) return null
         if (bestScore < MATCH_ACCEPT) return null
         if (bestScore - second < MARGIN_MIN) return null
         return Located(best, bestScore)
+    }
+
+    /**
+     * 三层搜索（带强剪枝与硬上限）。
+     *
+     * 只考虑「每一层起点在画面上确实空出来、落点在画面上确实有子」的分支：
+     * 已经走掉的格子在最终画面里一定空着，这条约束能把绝大多数分支砍掉。
+     */
+    private fun searchThreePly(
+        evaluator: Evaluator,
+        board: Board,
+    ): Evaluator.TwoPly? {
+        val deadline = System.nanoTime() + THREE_PLY_TIME_NS
+        var budget = THREE_PLY_BUDGET
+        var bestValue = -2f
+        var bestMoves: List<Move> = emptyList()
+
+        fun tooSlow(): Boolean =
+            budget <= 0 || System.nanoTime() >= deadline
+
+        outer@ for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+            val side2 = Pieces.otherSide(side)
+            for (first in Rules.genLegalMoves(board, side)) {
+                if (tooSlow()) break@outer
+                if (evaluator.occupiedOnScreenAt(first.from)) continue
+                if (!evaluator.occupiedOnScreenAt(first.to)) continue
+
+                val middle1 = Rules.makeMove(board, first)
+                for (second in Rules.genLegalMoves(middle1, side2)) {
+                    if (tooSlow()) break@outer
+                    if (evaluator.occupiedOnScreenAt(second.from)) continue
+                    if (!evaluator.occupiedOnScreenAt(second.to)) continue
+
+                    val middle2 = Rules.makeMove(middle1, second)
+                    for (third in Rules.genLegalMoves(middle2, side)) {
+                        if (tooSlow()) break@outer
+                        if (evaluator.occupiedOnScreenAt(third.from)) continue
+                        if (!evaluator.occupiedOnScreenAt(third.to)) continue
+                        budget--
+
+                        val value = evaluator.valueAfter(
+                            board, listOf(first, second, third),
+                        )
+                        if (value > bestValue) {
+                            bestValue = value
+                            bestMoves = listOf(first, second, third)
+                        }
+                    }
+                }
+            }
+        }
+        if (bestMoves.isEmpty()) return null
+        return Evaluator.TwoPly(bestValue, bestMoves)
     }
 
     /** 整盘吻合度（全部格子）。供诊断使用。 */
@@ -165,6 +264,40 @@ object LiveTracker {
         refs: Refs,
         source: GameSource,
     ): Float = Evaluator(board, probe, refs, source, flipped).value()
+
+    /**
+     * 用一帧（已确认与 [board] 吻合）补充参考库。
+     *
+     * 后半盘的光照、遮挡、棋子密集度与开局不同；随着对局推进补充少量参考，
+     * 能让整盘比对保持宽容。只在**判定成功后**调用，避免把错误局面写进参考。
+     *
+     * @return 新的参考库；没有需要补充的样本时原样返回
+     */
+    fun absorb(
+        board: Board,
+        flipped: Boolean,
+        probe: Recognizer.FrameProbe,
+        refs: Refs,
+        source: GameSource,
+    ): Refs {
+        var out = refs
+        for (i in 0 until Board.SIZE) {
+            val piece = board.at(i)
+            if (piece == Pieces.EMPTY) continue
+            val cell = probe.cells[toDisplay(i, flipped)] ?: continue
+            if (!source.probeOccupied(cell)) continue
+            // 只补充「已经确认吻合」的格子：和现有参考差太远的可能是误判，
+            // 留着也不加分，反而会稀释判据。
+            val existing = out.byCode[piece]
+            val similar = existing?.any { ref ->
+                Recognizer.signatureSimilarity(ref.shape, cell.signature) >= 0.80f
+            } ?: false
+            if (similar) {
+                out = out.withSample(piece, Ref(cell.signature, cell.warm))
+            }
+        }
+        return out
+    }
 
     /**
      * 增量求分器。
@@ -222,6 +355,28 @@ object LiveTracker {
             // 还原
             setCell(move.to, toPiece)
             setCell(move.from, fromPiece)
+            return value
+        }
+
+        /**
+         * 依次走完 [moves] 之后的整盘分（不改变自身状态）。
+         *
+         * 多层搜索用：把整条着法序列临时应用到局面上算一次分，再逐格还原。
+         * 中间被吃掉的棋子也在栈里，还原顺序反过来就是。
+         */
+        fun valueAfter(board: Board, moves: List<Move>): Float {
+            val undo = ArrayList<IntArray>(moves.size * 2)
+            for (move in moves) {
+                undo.add(intArrayOf(move.from, pieces[move.from]))
+                undo.add(intArrayOf(move.to, pieces[move.to]))
+                val moving = pieces[move.from]
+                setCell(move.from, Pieces.EMPTY)
+                setCell(move.to, moving)
+            }
+            val value = value()
+            for (i in undo.indices.reversed()) {
+                setCell(undo[i][0], undo[i][1])
+            }
             return value
         }
 

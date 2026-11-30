@@ -137,6 +137,64 @@ class LiveTrackerTest {
     }
 
     @Test
+    fun `切出去回来跨了三手也能自己追上`() {
+        // 三层兜底：红兵、黑将、红兵连着走三步，两层搜索够不到，
+        // 三层应该能把局面重新对上，不必让用户点「分」。
+        val start = Board().apply {
+            set(3, 0, Pieces.pieceOf(black, Pieces.KING))
+            set(4, 9, Pieces.pieceOf(red, Pieces.KING))
+            set(0, 6, Pieces.pieceOf(red, Pieces.PAWN))
+            set(2, 6, Pieces.pieceOf(red, Pieces.PAWN))
+        }
+        val shapes = shapesFor()
+        val refs = fakeRefs(shapes)
+
+        val first = Move.of(0, 6, 0, 5)
+        val second = Move.of(3, 0, 3, 1)
+        val third = Move.of(2, 6, 2, 5)
+        val next = Rules.makeMove(Rules.makeMove(Rules.makeMove(start, first), second), third)
+
+        val result = LiveTracker.locate(
+            start, false, probeFor(next, shapes), refs, GameSource.TIAN_TIAN, true,
+        )
+        assertEquals(listOf(first, second, third), result?.moves)
+    }
+
+    @Test
+    fun `参考会被补充但不会无限增长`() {
+        val board = Board().apply {
+            set(3, 0, Pieces.pieceOf(black, Pieces.KING))
+            set(4, 9, Pieces.pieceOf(red, Pieces.KING))
+            set(0, 6, Pieces.pieceOf(red, Pieces.PAWN))
+        }
+        val shapes = shapesFor()
+        var refs = fakeRefs(shapes)
+        val piece = Pieces.pieceOf(red, Pieces.PAWN)
+
+        // 同一字形反复补充：不应重复占用名额。
+        repeat(5) {
+            refs = LiveTracker.absorb(
+                board, false, probeFor(board, shapes), refs, GameSource.TIAN_TIAN,
+            )
+        }
+        assertEquals(1, refs.byCode[piece]?.size)
+
+        // 略有差异的字形会被补进来，但有上限。
+        repeat(6) { round ->
+            val variant = FloatArray(64) { i ->
+                (shapes[piece]?.get(i) ?: 0f) + (round + 1) * (i % 2).toFloat() * 6f
+            }
+            val probe = probeFor(
+                board, shapes, mapOf(Board.index(0, 6) to variant),
+            )
+            refs = LiveTracker.absorb(board, false, probe, refs, GameSource.TIAN_TIAN)
+        }
+        val size = refs.byCode[piece]?.size ?: 0
+        assertTrue("参考数量必须有上限，实际 $size", size <= 3)
+        assertTrue("有差异的样本应该被吸收", size >= 2)
+    }
+
+    @Test
     fun `翻转视角时格子映射是 180 度`() {
         val index = Board.index(2, 3)
         val display = LiveTracker.toDisplay(index, flipped = true)

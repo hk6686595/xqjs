@@ -286,10 +286,6 @@ class OverlayService : Service() {
     @Volatile
     private var autoAnalysisKey: String? = null
 
-    /** 当前悬浮层上箭头指向的那一着（规范化坐标）；玩家照走时优先采纳。 */
-    @Volatile
-    private var suggestedMove: Move? = null
-
     /** 串行化「是否要发起自动分析」的判定，避免同一局面被并发重复发起。 */
     private val autoLock = Any()
 
@@ -327,7 +323,6 @@ class OverlayService : Service() {
                         lastAnalyzedSource = null
                         livePaused = false
                         liveRefs = null
-                        suggestedMove = null
                         // 上一份定标可能属于另一个游戏，别再拿它做微调起点。
                         lastCalibration = null
                     }
@@ -495,7 +490,6 @@ class OverlayService : Service() {
         lastAnalyzedSource = null
         snapshotFromLive = false
         autoAnalysisKey = null
-        suggestedMove = null
         livePaused = false
         liveRefs = null
     }
@@ -774,9 +768,8 @@ class OverlayService : Service() {
             return
         }
 
-        // 用户主动分析：让正在跑的自动分析让位，上一手的提示也作废。
+        // 用户主动分析：让正在跑的自动分析让位。
         cancelAutoAnalysis()
-        suggestedMove = null
 
         val capture = ScreenCaptureService.instance
         if (capture == null) {
@@ -1271,7 +1264,6 @@ class OverlayService : Service() {
 
                 main.post {
                     if (token == analysisToken) {
-                        suggestedMove = move
                         hintView?.update(
                             usedCalibration,
                             result.flipped,
@@ -1716,8 +1708,12 @@ class OverlayService : Service() {
         lastSnapshot = updated
         snapshotFromLive = true
         liveFirstMismatchAt = 0L
-        // 这一手已经落地，界面上那条提示不再有效。
-        suggestedMove = null
+
+        // 判定已经确认：用这一帧给参考库补一份样本（后半盘光照/遮挡不同，
+        // 多一份参考能让整盘比对保持宽容）。只补「与现有参考吻合」的格子。
+        liveRefs = LiveTracker.absorb(
+            updated.board, updated.flipped, probe, refs, source,
+        )
 
         // 这一帧的棋盘内容已是新局面；标注区域被排除，可以直接当下一轮基准。
         liveBaseline = probe
@@ -1965,7 +1961,6 @@ class OverlayService : Service() {
         }
 
         overlayExtra = true
-        suggestedMove = move
         hintView?.update(
             calibration,
             recognition.flipped,
