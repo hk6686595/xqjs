@@ -26,11 +26,17 @@ object CalibrationPicker {
         val quality: Float,
         val usable: Boolean,
     ) {
+        /**
+         * 「像素级对齐」只由对齐置信度和网格自检决定。
+         *
+         * **不再要求 `issues` 为空**：`issues` 里经常只是「多余的马已丢弃」这类
+         * 已经被超量修正处理干净的良性提示，棋盘本身是对的；把它算成「未对齐」
+         * 会让每次分析都误判成需要自动校正网格。
+         */
         val aligned: Boolean
             get() = usable &&
                 mean >= ALIGNED_MEAN &&
-                !recognition.misaligned &&
-                recognition.issues.isEmpty()
+                !recognition.misaligned
     }
 
     /**

@@ -41,6 +41,9 @@ class ScreenCaptureService : Service() {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "projection_data"
 
+        /** 默认缓存帧间隔；实时标注开启时会临时调到 100ms。 */
+        const val DEFAULT_FRAME_INTERVAL_MS = 200L
+
         @Volatile
         var instance: ScreenCaptureService? = null
             private set
@@ -82,6 +85,20 @@ class ScreenCaptureService : Service() {
     private var latestBitmap: Bitmap? = null
     private var lastStoreMs = 0L
     private var frameCount = 0
+
+    /** 已缓存帧的序号，每存下一帧 +1。 */
+    @Volatile
+    var frameSerial = 0L
+        private set
+
+    /**
+     * 缓存帧的最小间隔。
+     *
+     * 默认 200ms，避免动画时每秒做几十次整屏转换；实时标注开启时会被
+     * 调到 100ms，让标注跟随更及时。
+     */
+    @Volatile
+    var frameIntervalMs = DEFAULT_FRAME_INTERVAL_MS
 
     /** 当前抓屏分辨率（MediaProjection 帧的像素尺寸）。 */
     @Volatile
@@ -207,6 +224,22 @@ class ScreenCaptureService : Service() {
         return null
     }
 
+    /**
+     * 在最新一帧上直接执行 [block]，不做整屏拷贝，并返回该帧的序号。
+     *
+     * 实时标注每 0.8 秒就要看一次 90 格；每次 [captureFrame] 都复制一张
+     * 10MB 的 ARGB 图会带来明显的 GC 压力。这里在锁内直接借用缓存帧，
+     * 采样（几十毫秒内）期间不会被 onFrame 回收。
+     *
+     * @return (帧序号, block 结果)；还没有任何帧时返回 null。
+     */
+    fun <T> withLatestFrame(block: (Bitmap) -> T): Pair<Long, T>? {
+        synchronized(this) {
+            val bitmap = latestBitmap ?: return null
+            return frameSerial to block(bitmap)
+        }
+    }
+
     /** 收到新帧：节流后转成 Bitmap 缓存。 */
     private fun onFrame(ir: ImageReader) {
         val image = try {
@@ -218,12 +251,13 @@ class ScreenCaptureService : Service() {
             frameCount++
             if (frameCount == 1) Log.i(TAG, "first frame arrived")
             val now = SystemClock.elapsedRealtime()
-            if (now - lastStoreMs < 200) return
+            if (now - lastStoreMs < frameIntervalMs) return
             lastStoreMs = now
             val converted = imageToBitmap(image) ?: return
             synchronized(this) {
                 latestBitmap?.recycle()
                 latestBitmap = converted
+                frameSerial++
             }
         } finally {
             image.close()

@@ -304,7 +304,7 @@ class MainActivity : Activity() {
             onClick = {
                 startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
             }))
-        footer.addView(Design.subtitle(this, "v0.4.3 · 画面仅在本机识别，不上传").apply {
+        footer.addView(Design.subtitle(this, "v0.5.0 · 画面仅在本机识别，不上传").apply {
             setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 10f), 0, 0)
             setTextColor(Palette.INK_FAINT)
         })

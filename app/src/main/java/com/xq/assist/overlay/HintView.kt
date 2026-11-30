@@ -56,9 +56,46 @@ class HintView(context: Context) : View(context) {
     var onTranslate: ((Float, Float) -> Unit)? = null
     var onScale: ((Float) -> Unit)? = null
 
+    /**
+     * 标注/箭头/信息卡内容变化时回调。
+     *
+     * 实时标注在悬浮层可见时抓帧；我们自己改画面（换标注、清箭头）必须先
+     * 作废它的基准帧，否则下一帧会把「我们画的字消失了」误当成棋子走掉。
+     */
+    var onContentChanged: (() -> Unit)? = null
+
     private var lastX = 0f
     private var lastY = 0f
     private var lastSpan = 0f
+
+    /** 复用的数组，避免每次 onDraw 分配；getLocationOnScreen 需要它。 */
+    private val screenOrigin = IntArray(2)
+
+    /**
+     * 定标坐标所在的参考分辨率。
+     *
+     * **必须用截图分辨率，而不是 View 的宽高**：定标是相对 MediaProjection
+     * 抓到的整屏图片标定的。悬浮窗若因状态栏/导航栏、厂商 ROM 限制而没有
+     * 铺满整屏，用 View 宽高去乘归一化坐标会把整张网格压扁，越靠下越偏。
+     * 老版本定标没有记录分辨率时，才退回 View 自身尺寸。
+     */
+    private fun referenceSize(cal: Calibration): Pair<Int, Int> {
+        val w = if (cal.imageWidth > 0) cal.imageWidth else width
+        val h = if (cal.imageHeight > 0) cal.imageHeight else height
+        return w to h
+    }
+
+    /** 识别用的格坐标 -> 屏幕上应该画的位置（处理黑白视角翻转）。 */
+    private fun gridPoint(x: Int, y: Int): PointF? {
+        val cal = calibration ?: return null
+        val gx = if (flipped) Board.COLS - 1 - x else x
+        val gy = if (flipped) Board.ROWS - 1 - y else y
+        val (refW, refH) = referenceSize(cal)
+        val (px, py) = cal.point(gx, gy, refW, refH)
+        // cal.point 给出的是整屏像素坐标；View 坐标要扣掉窗口自己在屏幕上的原点。
+        getLocationOnScreen(screenOrigin)
+        return PointF(px - screenOrigin[0], py - screenOrigin[1])
+    }
 
     private val gridLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Palette.GRID_ON_IMAGE
@@ -174,6 +211,7 @@ class HintView(context: Context) : View(context) {
                 "calImg=${calibration?.imageWidth}x${calibration?.imageHeight} " +
                 "cells=${cellGuesses.size} showLabels=$showCellLabels",
         )
+        onContentChanged?.invoke()
         invalidate()
     }
 
@@ -181,12 +219,40 @@ class HintView(context: Context) : View(context) {
     fun setInfo(lines: List<String>, sideText: String = "") {
         this.infoLines = lines
         this.sideText = sideText
+        onContentChanged?.invoke()
         invalidate()
     }
 
     /** 更新棋子右下角的「棋名 + 置信度」标注。 */
     fun setCells(cells: List<CellGuess>) {
         this.cellGuesses = cells.toList()
+        onContentChanged?.invoke()
+        invalidate()
+    }
+
+    /**
+     * 实时标注：只把标注挪到新位置，清掉已经过期的箭头/评分。
+     *
+     * 走子之后，上一轮的推荐着法和评分都不再成立，必须一起清掉，否则用户
+     * 会以为箭头仍然是当前局面的建议。
+     */
+    fun showLiveLabels(
+        calibration: Calibration?,
+        flipped: Boolean,
+        cells: List<CellGuess>,
+    ) {
+        this.calibration = calibration
+        this.flipped = flipped
+        this.cellGuesses = cells.toList()
+        this.bestMove = null
+        this.pvMoves = emptyList()
+        this.scoreText = ""
+        this.infoLines = emptyList()
+        this.sideText = ""
+        this.notice = null
+        // 不触发 onContentChanged：标注区域本来就被实时指纹排除在外，
+        // 「只是标注挪位置」不需要作废基准。清掉箭头/信息卡这件事由
+        // OverlayService 在 liveStep 里显式处理。
         invalidate()
     }
 
@@ -199,16 +265,8 @@ class HintView(context: Context) : View(context) {
         infoLines = emptyList()
         sideText = ""
         cellGuesses = emptyList()
+        onContentChanged?.invoke()
         invalidate()
-    }
-
-    /** 识别用的格坐标 -> 屏幕上应该画的位置（处理黑白视角翻转）。 */
-    private fun gridPoint(x: Int, y: Int): PointF? {
-        val cal = calibration ?: return null
-        val gx = if (flipped) Board.COLS - 1 - x else x
-        val gy = if (flipped) Board.ROWS - 1 - y else y
-        val (px, py) = cal.point(gx, gy, width, height)
-        return PointF(px, py)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -220,7 +278,8 @@ class HintView(context: Context) : View(context) {
         }
 
         val cell = calibration?.let { cal ->
-            val (cw, ch) = cal.cellSize(width, height)
+            val (refW, refH) = referenceSize(cal)
+            val (cw, ch) = cal.cellSize(refW, refH)
             min(cw, ch)
         } ?: (width / 10f)
 
@@ -336,10 +395,12 @@ class HintView(context: Context) : View(context) {
 
     private fun drawGridEditor(canvas: Canvas) {
         val cal = calibration ?: return
+        val (refW, refH) = referenceSize(cal)
+        getLocationOnScreen(screenOrigin)
 
         fun p(gx: Int, gy: Int): PointF {
-            val (x, y) = cal.point(gx, gy, width, height)
-            return PointF(x, y)
+            val (x, y) = cal.point(gx, gy, refW, refH)
+            return PointF(x - screenOrigin[0], y - screenOrigin[1])
         }
 
         for (x in 0..8) {

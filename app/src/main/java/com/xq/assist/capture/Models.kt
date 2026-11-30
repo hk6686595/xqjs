@@ -40,6 +40,16 @@ class Recognition(
     val sideToMove: Int = Pieces.RED,
     /** 轮走方的推断依据，界面直接显示。 */
     val sideReason: String = "",
+    /**
+     * 增量识别用：按**屏幕显示坐标**（未做 180° 翻转）保存的最终格子结果，
+     * key = y*9+x。
+     *
+     * 下一帧只有在「视觉上没有变化」的格子上才会复用它，因此这里存的是
+     * 修正（超量修复、象马仲裁）之后的最终值，而不是原始分类值。
+     */
+    val reuseCells: Map<Int, CellGuess> = emptyMap(),
+    /** 增量识别用：每格 8×8 灰度指纹，key 与 [reuseCells] 一致。 */
+    val cellSignatures: Map<Int, FloatArray> = emptyMap(),
 ) {
     val isTrusted: Boolean get() = issues.isEmpty()
 

@@ -10,6 +10,7 @@ import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * 整盘识别（移植自 xq/capture/recognize.py）。
@@ -49,6 +50,35 @@ object Recognizer {
     private const val MAX_PIECES = 32
     private const val MAX_PIECES_TOLERANCE = 4
     private const val ILLEGAL_DROP_CONF = 0.80f
+
+    /**
+     * 增量识别的格子指纹尺寸（8×8）与「视为没变化」的平均像素差上限。
+     *
+     * 8×8 是在「能区分棋子进出」和「容忍抗锯齿/1px 渲染抖动」之间的折中：
+     * 一颗棋子出现或消失会让均差远超 10，而轻微描边变化通常在 2–4。
+     * 宁可把变化格多判几次，也不要把真变化当成没变。
+     */
+    private const val SIGNATURE_SIZE = 8
+    private const val SIGNATURE_DIFF_MAX = 10f
+
+    /**
+     * 实时标注的「走了 / 落子」暗像素变化门槛。
+     *
+     * 取 0.07：天天象棋空格暗占比 0–0.03、棋子 ≥0.2，JJ 空格 ≤0.156、
+     * 棋子 ≥0.26，真实走子至少变化 0.1；而棋盘高亮/动画渐变通常只有 0.02–0.04。
+     * 悬浮层自己的标注在两帧之间若没挪动就不影响这个差值。
+     */
+    private const val LIVE_DARK_DROP = 0.07f
+    private const val LIVE_DARK_RISE = 0.07f
+
+    /**
+     * 实时帧差用的指纹分辨率。
+     *
+     * 用 16×16 而不是整盘识别的 8×8：吃子时落点是从「马」变成「车」，
+     * 两枚棋子都是深色字形，在 8×8 上平均亮度差很容易低于阈值，于是这步
+     * 吃子反推不出来。16×16 能看清字形差异。
+     */
+    private const val LIVE_SIGNATURE_SIZE = 16
 
     /**
      * 颜色判定的兜底门槛（正常路径走整盘自适应 [sideSplit]，这里只在
@@ -146,6 +176,15 @@ object Recognizer {
         sampleRadius: Float = SAMPLE_RADIUS,
         usePieceNet: Boolean = true,
         minDiskRatio: Float = 0f,
+        /**
+         * 增量识别：上一帧的结果。视觉上没变化的格子直接沿用它的结论，
+         * 只对变化的格子重新分类。传 null 就是普通整盘识别。
+         *
+         * 调用方必须保证两帧同一分辨率、同一份定标、同一套模板，并且
+         * 用 [com.xq.assist.core.MoveInference] 校验过结果确由合法着法演化而来；
+         * 否则应传 null 走整盘识别。
+         */
+        prior: Recognition? = null,
     ): Recognition {
         val width = bitmap.width
         val height = bitmap.height
@@ -156,15 +195,40 @@ object Recognizer {
 
         val cells = ArrayList<CellGuess>(Board.SIZE)
         val board = Board.empty()
+        val signatures = HashMap<Int, FloatArray>(Board.SIZE)
 
         for (y in 0 until Board.ROWS) {
             for (x in 0 until Board.COLS) {
+                val idx = Board.index(x, y)
                 val (cx, cy) = calibration.point(x, y, width, height)
                 val sample = sample(bitmap, cx, cy, radius)
                 if (sample == null) {
                     cells.add(CellGuess(x, y, Pieces.EMPTY, 0f))
                     continue
                 }
+                val signature = toPatch(sample, SIGNATURE_SIZE)
+                if (signature != null) signatures[idx] = signature
+
+                // 增量识别：这一格和上一帧长得一样，就直接沿用上次的结论，
+                // 不再跑 175 张模板的 NCC + 笔画 OCR + MLP。
+                // 只复用「像素几乎没变」的格子，棋子进出/走子会产生明显差异，
+                // 不会被误复用。
+                if (prior != null && signature != null) {
+                    val previous = prior.reuseCells[idx]
+                    val previousSignature = prior.cellSignatures[idx]
+                    if (previous != null && previousSignature != null &&
+                        signatureClose(signature, previousSignature)
+                    ) {
+                        val reused = CellGuess(
+                            x, y, previous.piece, previous.confidence,
+                            previous.runnerUp, previous.alignmentConfidence, previous.warm,
+                        )
+                        cells.add(reused)
+                        if (reused.piece != Pieces.EMPTY) board.set(x, y, reused.piece)
+                        continue
+                    }
+                }
+
                 if (sample.darkRatio < emptyDarkRatioMax) {
                     cells.add(
                         CellGuess(x, y, Pieces.EMPTY, emptyConfidence(sample.darkRatio, emptyDarkRatioMax)),
@@ -332,6 +396,18 @@ object Recognizer {
             }
         }
 
+        // 增量识别快照：把最终结果换算回屏幕显示坐标存起来，下一帧按
+        // 格子指纹决定哪些可以复用。步骤：翻转后的坐标再翻一次即可还原。
+        val reuseCells = HashMap<Int, CellGuess>(resultCells.size)
+        for (c in resultCells) {
+            val dx = if (flipped) Board.COLS - 1 - c.x else c.x
+            val dy = if (flipped) Board.ROWS - 1 - c.y else c.y
+            reuseCells[Board.index(dx, dy)] = CellGuess(
+                dx, dy, c.piece, c.confidence,
+                c.runnerUp, c.alignmentConfidence, c.warm,
+            )
+        }
+
         return Recognition(
             resultBoard,
             resultCells,
@@ -340,6 +416,8 @@ object Recognizer {
             misaligned,
             sideGuess.side,
             sideGuess.reason,
+            reuseCells,
+            signatures,
         )
     }
 
@@ -527,6 +605,192 @@ object Recognizer {
     }
 
     /**
+     * 实时跟随用的格子特征：字形指纹 + 排除右下角标注后的暗占比。
+     *
+     * 与整盘识别的 [toPatch] 最大的区别：**右下象限整块不采样**。悬浮层
+     * 把「棋名 + 置信度」标注画在交叉点右下角，正好落在这个象限里；如果不
+     * 排除，标注会和棋子字形叠在一起，吃子时「马 → 车」的差异会被大幅稀释，
+     * 而且棋子刚走掉的格子会被残留标注撑成「有子」。
+     *
+     * 指纹和暗占比在同一次扫描里算完，避免 400ms 轮询时重复遍历像素。
+     */
+    private class LiveFeatures(val signature: FloatArray, val darkRatio: Float)
+
+    private fun liveFeatures(
+        sample: Sample,
+        size: Int = LIVE_SIGNATURE_SIZE,
+    ): LiveFeatures? {
+        val sw = sample.width
+        val sh = sample.height
+        if (sw < 4 || sh < 4) return null
+        val px = sample.pixels
+        val out = FloatArray(size * size)
+        val halfX = sw / 2
+        val halfY = sh / 2
+        var dark = 0
+        var total = 0
+
+        val xEdge = IntArray(size + 1)
+        val yEdge = IntArray(size + 1)
+        for (i in 0..size) {
+            xEdge[i] = (i.toLong() * sw / size).toInt()
+            yEdge[i] = (i.toLong() * sh / size).toInt()
+        }
+
+        for (ty in 0 until size) {
+            val y0 = yEdge[ty]
+            val y1 = max(yEdge[ty + 1], y0 + 1)
+            for (tx in 0 until size) {
+                val x0 = xEdge[tx]
+                val x1 = max(xEdge[tx + 1], x0 + 1)
+                var sum = 0f
+                var n = 0
+                for (y in y0 until y1) {
+                    val rowBase = y * sw
+                    // 右下象限（标注所在处）逐像素排除，避免标注污染字形差异。
+                    val end = if (y >= halfY) min(x1, halfX) else x1
+                    var x = x0
+                    while (x < end) {
+                        val value = PixelMath.luminance(px[rowBase + x])
+                        sum += value
+                        if (value < DARK_LUM) dark++
+                        n++
+                        x++
+                    }
+                }
+                out[ty * size + tx] = if (n > 0) sum / n else 0f
+                total += n
+            }
+        }
+        val darkRatio = if (total > 0) dark.toFloat() / total else 0f
+        return LiveFeatures(out, darkRatio)
+    }
+
+    /**
+     * 排除右下角标注区域后的字色暖度（与 [redness] 同一归一化，范围 -1..1）。
+     *
+     * 红方字色 R−B 明显为正，黑方为负；车/马这类红黑字形完全相同的棋子，
+     * 仅靠灰度指纹分不出阵营，靠这个值一起校验落点上的棋子是不是起点那颗。
+     */
+    private fun maskedWarm(sample: Sample): Float {
+        val sw = sample.width
+        val sh = sample.height
+        val px = sample.pixels
+        val halfX = sw / 2
+        val halfY = sh / 2
+        // 只看中央区域：去掉箭头序号/圆环边角与棋盘纹理对字色的干扰。
+        val marginX = sw / 8
+        val marginY = sh / 8
+
+        val hist = IntArray(256)
+        var total = 0
+        for (y in marginY until sh - marginY) {
+            val rowBase = y * sw
+            val end = if (y >= halfY) min(sw - marginX, halfX) else sw - marginX
+            var x = marginX
+            while (x < end) {
+                hist[PixelMath.luminanceInt(px[rowBase + x])]++
+                total++
+                x++
+            }
+        }
+        if (total == 0) return 0f
+
+        val target = total * 3 / 10
+        var acc = 0
+        var cut = 255
+        for (level in 0..255) {
+            acc += hist[level]
+            if (acc >= target) {
+                cut = level
+                break
+            }
+        }
+
+        var rSum = 0L
+        var bSum = 0L
+        var count = 0
+        for (y in marginY until sh - marginY) {
+            val rowBase = y * sw
+            val end = if (y >= halfY) min(sw - marginX, halfX) else sw - marginX
+            var x = marginX
+            while (x < end) {
+                val p = px[rowBase + x]
+                if (PixelMath.luminanceInt(p) <= cut) {
+                    rSum += (p shr 16) and 0xFF
+                    bSum += p and 0xFF
+                    count++
+                }
+                x++
+            }
+        }
+        if (count == 0) return 0f
+        val rMean = rSum.toFloat() / count
+        val bMean = bSum.toFloat() / count
+        return ((rMean - bMean - 60f) / 40f).coerceIn(-1f, 1f)
+    }
+
+    /** 两张格子指纹是否近似相同（平均像素差在阈值内）。 */
+    private fun signatureClose(a: FloatArray, b: FloatArray): Boolean {
+        if (a.size != b.size || a.isEmpty()) return false
+        var sum = 0f
+        for (i in a.indices) sum += abs(a[i] - b[i])
+        return sum / a.size <= SIGNATURE_DIFF_MAX
+    }
+
+    /**
+     * 两格字形指纹的相似度（中心化余弦），范围约 -1..1。
+     *
+     * 用来确认「落点上出现的棋子」就是「起点那颗棋子」：同一枚棋子的字形
+     * 在任意交叉点都应该高度相似；不同兵种/阵营的字形差距明显。中心化后
+     * 对棋盘高亮、整体明暗变化不敏感。
+     *
+     * @return 相似度；任一指纹为空时返回 -1（表示不可用）。
+     */
+    fun signatureSimilarity(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size || a.size < 4) return -1f
+        // 只比较中央区域：边缘的箭头序号、棋盘纹理、高亮边角不参与，
+        // 同一枚棋子在不同落点/带不同覆盖物时更稳定。
+        val side = sqrt(a.size.toFloat()).toInt()
+        val square = side * side == a.size
+        val border = if (square && side >= 8) side / 8 else 0
+        val lo = border
+        val hi = side - border
+
+        var meanA = 0f
+        var meanB = 0f
+        var count = 0
+        for (y in lo until hi) {
+            val row = y * side
+            for (x in lo until hi) {
+                meanA += a[row + x]
+                meanB += b[row + x]
+                count++
+            }
+        }
+        if (count == 0) return -1f
+        meanA /= count
+        meanB /= count
+
+        var dot = 0.0
+        var normA = 0.0
+        var normB = 0.0
+        for (y in lo until hi) {
+            val row = y * side
+            for (x in lo until hi) {
+                val i = row + x
+                val va = a[i] - meanA
+                val vb = b[i] - meanB
+                dot += va * vb
+                normA += va * va
+                normB += vb * vb
+            }
+        }
+        if (normA <= 1e-6 || normB <= 1e-6) return -1f
+        return (dot / sqrt(normA * normB)).toFloat()
+    }
+
+    /**
      * 供定标精修使用的取样接口。
      *
      * 精修要评估几十到几百组候选网格，必须走和整盘识别完全相同的取样
@@ -568,6 +832,99 @@ object Recognizer {
         // 与 recognize() 保持一致：漏了这一步，精修会按「文字也算棋子」的
         // 旧规则挑网格，选出来的定标和真正识别时对不上。
         return minDiskRatio > 0f && sample.diskRatio < minDiskRatio
+    }
+
+    // ------------------------------------------------------------ 实时帧差
+
+    /**
+     * 单格的轻量探测结果：判空统计 + 8×8 指纹，不做兵种分类。
+     *
+     * 实时标注只需要回答「这一格有没有变化、棋子是不是走了」，不需要知道
+     * 走成了什么，所以这里刻意不跑 175 张模板的 NCC / OCR / MLP。
+     */
+    class CellProbe(
+        /** 整个取样框的暗像素占比（含右下角标注，仅供判空参考）。 */
+        val darkRatio: Float,
+        /** 排除右下角标注区域后的暗像素占比；判断「这里有没有棋子」用它。 */
+        val pieceDarkRatio: Float,
+        /**
+         * 排除标注区域后的字色暖度（同 [redness] 的归一化），
+         * 用来区分红黑——车/马这类字形相同、只有颜色不同的棋子靠它区分。
+         */
+        val warm: Float,
+        val diskRatio: Float,
+        val signature: FloatArray,
+    )
+
+    /** 一帧 90 格的探测结果；数组下标 = y*9+x（屏幕显示坐标）。 */
+    class FrameProbe(val cells: Array<CellProbe?>)
+
+    /**
+     * 两帧之间的差异。
+     *
+     * - [changed]：指纹明显变化的格子；
+     * - [left]：暗像素明显减少的格子（棋子离开）；
+     * - [arrived]：暗像素明显增加的格子（棋子落到空格）。
+     */
+    class FrameDiff(
+        val changed: Set<Int>,
+        val left: Set<Int>,
+        val arrived: Set<Int>,
+    )
+
+    /** 轻量探测整盘（只算判空统计与格子指纹）。 */
+    fun probeFrame(
+        bitmap: Bitmap,
+        calibration: Calibration,
+        sampleRadius: Float = SAMPLE_RADIUS,
+    ): FrameProbe {
+        val width = bitmap.width
+        val height = bitmap.height
+        val (cw, ch) = calibration.cellSize(width, height)
+        val radius = min(cw, ch) * sampleRadius
+        val out = arrayOfNulls<CellProbe>(Board.SIZE)
+        for (y in 0 until Board.ROWS) {
+            for (x in 0 until Board.COLS) {
+                val (cx, cy) = calibration.point(x, y, width, height)
+                val sample = sample(bitmap, cx, cy, radius) ?: continue
+                val features = liveFeatures(sample) ?: continue
+                out[Board.index(x, y)] = CellProbe(
+                    darkRatio = sample.darkRatio,
+                    pieceDarkRatio = features.darkRatio,
+                    warm = maskedWarm(sample),
+                    diskRatio = sample.diskRatio,
+                    signature = features.signature,
+                )
+            }
+        }
+        return FrameProbe(out)
+    }
+
+    /**
+     * 比较两帧，找出变化的格子。
+     *
+     * 悬浮层可见时抓到的帧里包含我们自己的标注和箭头，但只要它们在这两帧
+     * 之间没动过，就不会产生差异；棋子走掉/落下的格子则会有明显的暗像素
+     * 变化，足以定位走子。
+     */
+    fun diffFrames(
+        previous: FrameProbe,
+        current: FrameProbe,
+        leftDrop: Float = LIVE_DARK_DROP,
+        arriveRise: Float = LIVE_DARK_RISE,
+    ): FrameDiff {
+        val changed = HashSet<Int>()
+        val left = HashSet<Int>()
+        val arrived = HashSet<Int>()
+        for (i in 0 until Board.SIZE) {
+            val before = previous.cells[i] ?: continue
+            val after = current.cells[i] ?: continue
+            if (!signatureClose(before.signature, after.signature)) changed.add(i)
+            val delta = after.pieceDarkRatio - before.pieceDarkRatio
+            if (delta <= -leftDrop) left.add(i)
+            if (delta >= arriveRise) arrived.add(i)
+        }
+        return FrameDiff(changed, left, arrived)
     }
 
     fun patchAt(

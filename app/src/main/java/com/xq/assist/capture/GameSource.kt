@@ -156,6 +156,8 @@ enum class GameSource(
         playerSide: Int = Recognizer.SIDE_AUTO,
         forcedSide: Int = Recognizer.SIDE_AUTO,
         checkScene: Boolean = true,
+        /** 增量识别：上一帧结果；null 表示整盘识别。 */
+        prior: Recognition? = null,
     ): Recognition = Recognizer.recognize(
         bitmap, calibration, templates, playerSide, forcedSide,
         checkScene = checkScene,
@@ -163,7 +165,29 @@ enum class GameSource(
         sampleRadius = sampleRadius,
         usePieceNet = usePieceNet,
         minDiskRatio = if (requireWarmDisk) minDiskRatio else 0f,
+        prior = prior,
     )
+
+    /** 按本来源的取样半径做轻量帧探测（实时标注用，不做兵种分类）。 */
+    fun probeFrame(
+        bitmap: android.graphics.Bitmap,
+        calibration: Calibration,
+    ): Recognizer.FrameProbe = Recognizer.probeFrame(bitmap, calibration, sampleRadius)
+
+    /** 某个探测格是否算「有棋子」。与识别主路径的判空规则一致。 */
+    fun probeOccupied(cell: Recognizer.CellProbe?): Boolean {
+        if (cell == null) return false
+        // pieceDarkRatio 排除了右下角标注象限，整体暗占比约比整格低 1/4。
+        // 天天象棋仍用原门槛（空格 ≤0.03，余量充足，避免把楚河汉界/坐标数字
+        // 误判成有子）；JJ 有木盘判据兜底，可以下调门槛，避免棋子擦边被判成空格。
+        val darkThreshold = if (requireWarmDisk) {
+            emptyDarkRatioMax * 0.6f
+        } else {
+            emptyDarkRatioMax
+        }
+        if (cell.pieceDarkRatio < darkThreshold) return false
+        return !requireWarmDisk || cell.diskRatio >= minDiskRatio
+    }
 
     /** 按本来源的规则判断某个交叉点是否为空。 */
     fun isCellEmpty(

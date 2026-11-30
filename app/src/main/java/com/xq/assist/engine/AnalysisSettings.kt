@@ -22,6 +22,20 @@ data class AnalysisSettings(
     val saveDiagnosticFrame: Boolean = false,
     /** 是否在棋子右下角显示「棋名 + 置信度」。 */
     val showCellLabels: Boolean = true,
+    /**
+     * 实时标注：不点「分」时也持续做轻量帧差，走子后把对应标注跟过去。
+     *
+     * 需要常驻抓屏（约 0.1 秒检查一次新帧），耗电更高，也更可能被游戏感知，
+     * 所以默认关闭。
+     */
+    val liveLabels: Boolean = false,
+    /**
+     * 自动分析：实时跟踪到「轮到玩家走」时，直接用跟踪到的局面跑引擎，
+     * 不再整盘识别；局面出错时玩家点「分」退回识别兜底。
+     *
+     * 依赖 [liveLabels]（没有持续跟踪就没有可靠的局面）。
+     */
+    val autoAnalyze: Boolean = true,
     /** 当前识别的游戏；决定加载哪一套棋子模板。 */
     val gameSource: GameSource = GameSource.TIAN_TIAN,
     /** 使用哪个引擎做分析。 */
@@ -91,6 +105,8 @@ object SettingsStore {
     private const val KEY_FORCED_SIDE = "forced_side_to_move"
     private const val KEY_DIAG_PNG = "save_diagnostic_png"
     private const val KEY_CELL_LABELS = "show_cell_labels"
+    private const val KEY_LIVE_LABELS = "live_labels"
+    private const val KEY_AUTO_ANALYZE = "auto_analyze"
     private const val KEY_GAME_SOURCE = "game_source"
     private const val KEY_ENGINE_KIND = "engine_kind"
 
@@ -143,6 +159,8 @@ object SettingsStore {
             forcedSideToMove = validSide(forcedSide, defaults.forcedSideToMove),
             saveDiagnosticFrame = prefs.getBoolean(KEY_DIAG_PNG, defaults.saveDiagnosticFrame),
             showCellLabels = prefs.getBoolean(KEY_CELL_LABELS, defaults.showCellLabels),
+            liveLabels = prefs.getBoolean(KEY_LIVE_LABELS, defaults.liveLabels),
+            autoAnalyze = prefs.getBoolean(KEY_AUTO_ANALYZE, defaults.autoAnalyze),
             gameSource = GameSource.fromKey(
                 prefs.getString(KEY_GAME_SOURCE, defaults.gameSource.key),
             ),
@@ -162,6 +180,8 @@ object SettingsStore {
             .putInt(KEY_FORCED_SIDE, settings.forcedSideToMove)
             .putBoolean(KEY_DIAG_PNG, settings.saveDiagnosticFrame)
             .putBoolean(KEY_CELL_LABELS, settings.showCellLabels)
+            .putBoolean(KEY_LIVE_LABELS, settings.liveLabels)
+            .putBoolean(KEY_AUTO_ANALYZE, settings.autoAnalyze)
             .putString(KEY_GAME_SOURCE, settings.gameSource.key)
             .putString(KEY_ENGINE_KIND, settings.engineKind.key)
             .apply()

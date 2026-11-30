@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
@@ -20,17 +21,23 @@ import com.xq.assist.capture.Calibration
 import com.xq.assist.capture.CalibrationPicker
 import com.xq.assist.capture.CalibrationRefiner
 import com.xq.assist.capture.CalibrationStore
+import com.xq.assist.capture.CellGuess
 import com.xq.assist.capture.GameSource
+import com.xq.assist.capture.LiveTracker
 import com.xq.assist.capture.Recognition
 import com.xq.assist.capture.Recognizer
 import com.xq.assist.capture.TemplateSet
+import com.xq.assist.core.Board
 import com.xq.assist.core.Fen
 import com.xq.assist.core.Iccs
+import com.xq.assist.core.Move
+import com.xq.assist.core.MoveInference
 import com.xq.assist.core.Notation
 import com.xq.assist.core.Pieces
 import com.xq.assist.core.Rules
 import com.xq.assist.engine.AnalysisSettings
 import com.xq.assist.engine.EngineHolder
+import com.xq.assist.engine.EngineOutcome
 import com.xq.assist.engine.EngineProgress
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.engine.Uci
@@ -58,6 +65,33 @@ class OverlayService : Service() {
 
         /** 悬浮层自动精修的时间上限（秒）。 */
         private const val AUTO_REFINE_SECONDS = 8.0
+
+        /**
+         * 实时标注的轮询间隔。
+         *
+         * 100ms 只是「看有没有新帧」的频率；抓屏缓存没变化时会直接跳过，
+         * 不会真的去扫 90 格，所以静态画面下开销可以忽略。
+         */
+        private const val LIVE_INTERVAL_MS = 100L
+
+        /** 实时标注期间让抓屏缓存也跟着提到 100ms，否则最快也只有 200ms 的新帧。 */
+        private const val LIVE_CAPTURE_INTERVAL_MS = 100L
+
+        /**
+         * 棋盘和画面持续对不上多久后，暂停实时跟随并提示用户点「分」。
+         *
+         * 增量跟随一旦漏/错一手就很难自愈；这里**不做自动整盘识别**，
+         * 只停下来交还控制权，避免识别结果擅自改动局面。
+         */
+        private const val LIVE_UNSYNC_AFTER_MS = 4_000L
+
+        /**
+         * 整盘吻合度高于它时，认为「棋盘和画面仍然对得上」。
+         *
+         * 用于两种情况：这一帧没有可确认的着法（刷新基准继续）、以及暂停后
+         * 自动恢复（避免一次误判就永久卡住）。
+         */
+        private const val LIVE_RECOVER_SCORE = 0.75f
 
         /**
          * 前台检测周期。
@@ -118,11 +152,16 @@ class OverlayService : Service() {
     private var chipGapPx = 0
 
     /** 前台联动：窗口是否挂在 WindowManager 上、是否因「游戏不在前台」被隐藏。 */
+    @Volatile
     private var overlayAttached = false
+    @Volatile
     private var overlayVisible = true
     private var foregroundWatchRunning = false
     /** 上一次看到的前台包名，仅用于日志去重。 */
     private var lastForegroundPkg: String? = null
+    /** 前台当前是否确实是目标游戏（不是助手自己）；实时标注据此决定是否取样。 */
+    @Volatile
+    private var gameInForeground = false
     /** 已学习/缓存到的游戏包名，避免每个 tick 都读 SharedPreferences。 */
     private var lastLearnedPackage: String? = null
     /** 抓帧前记下的前台包名，识别确认是棋盘后才转正（见 confirmLearnedPackage）。 */
@@ -153,6 +192,7 @@ class OverlayService : Service() {
     private var diffPixelsB = IntArray(0)
 
     /** 微调模式：网格叠在真实游戏画面上，拖动/缩放后保存。 */
+    @Volatile
     private var editing = false
     private var workingCal: Calibration? = null
     private var editStartCal: Calibration? = null
@@ -160,6 +200,102 @@ class OverlayService : Service() {
     /** 最近一次分析实际采用的定标；微调时优先从它开始。 */
     @Volatile
     private var lastCalibration: Calibration? = null
+
+    /**
+     * 最近一次通过全部闸门的识别结果（增量识别的上一帧基准）。
+     *
+     * 只保存识别结果与每格指纹，不保存整张 Bitmap：1080×2400 的一帧要
+     * 10MB 左右，而增量识别只需要「哪一格变化了」，指纹足够。
+     */
+    @Volatile
+    private var lastSnapshot: Recognition? = null
+
+    /** [lastSnapshot] 是用哪套模板/游戏识别出来的；切游戏后必须作废。 */
+    @Volatile
+    private var lastAnalyzedSource: GameSource? = null
+
+    /**
+     * [lastSnapshot] 是否被实时标注改过（而没有经过整盘识别）。
+     *
+     * 实时标注抓的帧里带着我们自己的标注，格子指纹被污染，不能拿来给下一次
+     * 整盘识别做增量复用；所以只要实时改过一次，下一次「分」就老老实实
+     * 走整盘识别，成功后清掉这个标记。
+     */
+    @Volatile
+    private var snapshotFromLive = false
+
+    // ---- 实时标注 ----
+
+    private var liveThread: HandlerThread? = null
+    private var liveHandler: Handler? = null
+
+    @Volatile
+    private var liveRunning = false
+
+    /** 上一次探测的基准帧（带悬浮层的画面）。跨线程读写，必须 volatile。 */
+    @Volatile
+    private var liveBaseline: Recognizer.FrameProbe? = null
+
+    /**
+     * 悬浮层当前是否还画着箭头/信息卡。
+     *
+     * 这些东西不在棋盘占位对比能排除的区域内，所以它们可见时只能靠帧差
+     * （静态内容会抵消）；等实时标注把它们清掉后，才启用「棋盘 vs 画面」
+     * 的占位对比。
+     */
+    @Volatile
+    private var overlayExtra = false
+
+    /** 上一次真正扫描过的抓屏帧序号；同一帧不重复扫。 */
+    @Volatile
+    private var liveLastProbedSerial = -1L
+
+    /**
+     * 只信任序号大于它的帧。
+     *
+     * 清掉箭头/信息卡后，缓存里可能还是带箭头的旧帧；用序号而不是固定延时，
+     * 能精确等到「清掉之后新产生的那一帧」再做棋盘占位对比。
+     */
+    @Volatile
+    private var liveTrustAfterSerial = -1L
+
+    /** 第一次发现棋盘和画面对不上的时刻；持续太久就暂停跟随。 */
+    @Volatile
+    private var liveFirstMismatchAt = 0L
+
+    /** 跟踪已经不可信，暂停实时跟随/自动分析，等用户点「分」重新识别。 */
+    @Volatile
+    private var livePaused = false
+
+    /**
+     * 本盘棋子的参考库（字形 + 字色），由点「分」时的干净帧建立。
+     *
+     * 实时跟随靠它把每格字形和「本盘已知的这批棋子」比对，用整盘吻合度
+     * 判断局面；单帧读错不会累积成错位。
+     */
+    @Volatile
+    private var liveRefs: LiveTracker.Refs? = null
+
+    // ---- 自动分析（对手走完、轮到玩家时直接用跟踪局面求一手） ----
+
+    /** 每次自动分析递增；局面变了/用户点了「分」就让旧结果作废。 */
+    @Volatile
+    private var autoAnalysisToken = 0
+
+    /** 最近一次自动分析的局面（FEN），避免同一局面重复跑引擎。 */
+    @Volatile
+    private var autoAnalysisKey: String? = null
+
+    /** 当前悬浮层上箭头指向的那一着（规范化坐标）；玩家照走时优先采纳。 */
+    @Volatile
+    private var suggestedMove: Move? = null
+
+    /** 串行化「是否要发起自动分析」的判定，避免同一局面被并发重复发起。 */
+    private val autoLock = Any()
+
+    /** 用户正在拖「分」按钮；此时画面变化不是走子，跳过检测。 */
+    @Volatile
+    private var userTouching = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -186,10 +322,20 @@ class OverlayService : Service() {
                     if (settings.gameSource != previousSource) {
                         lastLearnedPackage = null
                         lastForegroundPkg = null
+                        // 模板都换了，旧局面不能再当作增量识别的基准。
+                        lastSnapshot = null
+                        lastAnalyzedSource = null
+                        livePaused = false
+                        liveRefs = null
+                        suggestedMove = null
+                        // 上一份定标可能属于另一个游戏，别再拿它做微调起点。
+                        lastCalibration = null
                     }
                     hintView?.showCellLabels = settings.showCellLabels
                     hintView?.invalidate()
                     sideChip?.text = sideChipText(settings.forcedSideToMove)
+                    // 标注开关或「实时标注」可能刚被改过，按新设置重启轮询。
+                    restartLiveIfNeeded()
                 }
             }
         }
@@ -218,6 +364,16 @@ class OverlayService : Service() {
 
         val hint = HintView(this).apply {
             showCellLabels = settings.showCellLabels
+            // 标注/箭头/信息卡一变，实时标注的基准帧立即作废。
+            // 再补一次延迟作废：内容变化后要等一帧真正合成、被抓屏缓存到，
+            // 免得基准帧仍是我们改之前的旧画面。
+            onContentChanged = {
+                liveResetBaseline()
+                liveHandler?.postDelayed(
+                    { if (liveRunning) liveResetBaseline() },
+                    260L,
+                )
+            }
         }
         val hp = WindowManager.LayoutParams(
             screenWidth,
@@ -299,18 +455,26 @@ class OverlayService : Service() {
         // 标注关掉时明确说一声：它是「分」分析后最主要的核对手段，
         // 用户很容易在不知情的情况下把它关了，然后以为功能坏了。
         toast(
-            if (settings.showCellLabels) {
-                "悬浮提示已开启：点「分」分析"
-            } else {
-                "悬浮提示已开启（棋子标注已关闭，可在主界面「标注」里打开）"
+            when {
+                !settings.showCellLabels ->
+                    "悬浮提示已开启（棋子标注已关闭，可在主界面「标注」里打开）"
+                settings.liveLabels -> if (settings.autoAnalyze) {
+                    "悬浮提示已开启：实时标注 + 自动分析（轮到你时直接出着法）"
+                } else {
+                    "悬浮提示已开启：实时标注已开，走子后标注会自动跟随"
+                }
+                else -> "悬浮提示已开启：点「分」分析"
             },
         )
+        if (settings.liveLabels && settings.showCellLabels) startLive()
     }
 
     private fun hideOverlay() {
         // 关闭悬浮层时尽快停下抓帧/精修/搜索。
         cancelRequested = true
         stopForegroundWatch()
+        cancelAutoAnalysis()
+        stopLive()
         val manager = wm
         if (manager != null) {
             hintView?.let { runCatching { manager.removeView(it) } }
@@ -326,6 +490,14 @@ class OverlayService : Service() {
         isShowing = false
         overlayAttached = false
         overlayVisible = true
+        // 关掉悬浮层就作废增量识别的基准：下次重新开启时棋盘可能已经换页。
+        lastSnapshot = null
+        lastAnalyzedSource = null
+        snapshotFromLive = false
+        autoAnalysisKey = null
+        suggestedMove = null
+        livePaused = false
+        liveRefs = null
     }
 
     // ------------------------------------------------------------ 前台联动
@@ -400,11 +572,19 @@ class OverlayService : Service() {
             lastForegroundPkg = nowPkg
         }
         // 自己：保持显示，别让用户在自己界面里看不到按钮。
-        if (nowPkg == packageName) return true
+        if (nowPkg == packageName) {
+            gameInForeground = false
+            return true
+        }
         // 内置清单（含各渠道包）命中即算在游戏里。
-        if (settings.gameSource.matchesPackage(nowPkg)) return true
+        if (settings.gameSource.matchesPackage(nowPkg)) {
+            gameInForeground = true
+            return true
+        }
         // 再认一次运行时学到的包名。
-        return learnedPackage()?.let { nowPkg == it || nowPkg.startsWith("$it.") } ?: false
+        val learnedHit = learnedPackage()?.let { nowPkg == it || nowPkg.startsWith("$it.") } == true
+        gameInForeground = learnedHit
+        return learnedHit
     }
 
     /**
@@ -490,7 +670,17 @@ class OverlayService : Service() {
         if (!force && overlayVisible == visible) return
         overlayVisible = visible
         applyOverlayVisibility()
+        // 显示/隐藏会改变画面，实时标注的基准帧立即作废。
+        liveResetBaseline()
         Log.i(TAG, "overlay visible=$visible")
+        // 切回游戏时如果正好轮到玩家，也直接补一次自动分析。
+        if (visible && liveRunning) {
+            val snapshot = lastSnapshot
+            val calibration = lastCalibration
+            if (snapshot != null && calibration != null) {
+                maybeAutoAnalyse(snapshot, calibration)
+            }
+        }
     }
 
     private fun applyOverlayVisibility() {
@@ -584,6 +774,10 @@ class OverlayService : Service() {
             return
         }
 
+        // 用户主动分析：让正在跑的自动分析让位，上一手的提示也作废。
+        cancelAutoAnalysis()
+        suggestedMove = null
+
         val capture = ScreenCaptureService.instance
         if (capture == null) {
             Log.w(TAG, "no capture service")
@@ -641,6 +835,9 @@ class OverlayService : Service() {
         hintView?.setCells(emptyList())
         trigger?.text = "…"
         toast("分析中…（再点可取消）")
+        // 分析结果会画箭头/信息卡，这期间实时跟随只用帧差。
+        overlayExtra = true
+        liveResetBaseline()
 
         // 必须在主线程摘窗口；随后在后台等一帧再抓图
         val hp = hintParams
@@ -716,97 +913,156 @@ class OverlayService : Service() {
                     }
                 }
 
-                // 逐份已保存定标识别打分，选最清晰的一份。
-                val evaluated = CalibrationPicker.evaluate(
-                    frame,
-                    candidates,
-                    tpl,
-                    settings.playerSide,
-                    settings.forcedSideToMove,
-                    settings.gameSource,
-                )
-                var chosen = CalibrationPicker.best(evaluated)
-                var usedCalibration = chosen?.calibration ?: candidates.first()
-                var recognition: Recognition? = chosen?.recognition
+                // 增量识别：上一帧可信时，先只重识别「像素有变化」的格子，
+                // 再用规则反推这 1–2 步走了什么。反推不成立就回退整盘识别。
+                var usedCalibration = candidates.first()
+                var recognition: Recognition? = null
+                var detectedText: String? = null
+                var usedIncremental = false
 
-                // 画面有遮罩/变暗时精修也救不回来，直接拒绝，别浪费 8 秒。
-                val earlyScene = chosen?.recognition?.issues?.firstOrNull {
-                    it.contains("偏暗") || it.contains("遮挡")
-                }
-                if (earlyScene != null) {
-                    main.post {
-                        if (token == analysisToken) {
-                            hintView?.update(
-                                usedCalibration, chosen.recognition.flipped,
-                                null, emptyList(), "",
-                                "识别不可靠：$earlyScene",
-                            )
-                        }
-                    }
-                    return@Thread
-                }
-
-                if (chosen == null || !chosen.aligned) {
-                    main.post {
-                        if (token == analysisToken) {
-                            hintView?.update(
-                                usedCalibration, recognition?.flipped ?: false,
-                                null, emptyList(), "",
-                                "识别不可靠，正在自动校正网格…",
-                            )
-                        }
-                    }
-                    val seedCal = chosen?.calibration ?: usedCalibration
-                    val refined = try {
-                        CalibrationRefiner.refine(
-                            image = frame,
-                            start = seedCal,
-                            templates = tpl,
-                            maxSeconds = AUTO_REFINE_SECONDS,
-                            source = settings.gameSource,
-                            shouldCancel = {
-                                cancelRequested || token != analysisToken || !isShowing
-                            },
+                val previous = lastSnapshot
+                val previousCal = lastCalibration
+                if (previous != null && previousCal != null &&
+                    !snapshotFromLive &&
+                    lastAnalyzedSource == settings.gameSource &&
+                    previousCal.imageWidth == frame.width &&
+                    previousCal.imageHeight == frame.height &&
+                    !previous.misaligned &&
+                    previous.reuseCells.isNotEmpty() &&
+                    Fen.playableReason(previous.board) == null
+                ) {
+                    val incremental = try {
+                        settings.gameSource.recognize(
+                            frame, previousCal, tpl,
+                            settings.playerSide, settings.forcedSideToMove,
+                            prior = previous,
                         )
                     } catch (t: Throwable) {
-                        Log.w(TAG, "auto refine failed", t)
+                        Log.w(TAG, "incremental recognize failed", t)
                         null
                     }
-                    if (refined != null && refined.reason == null) {
-                        usedCalibration = refined.calibration
-                        // 精修结果属于当前选中的游戏，带上归属再存。
-                        CalibrationStore(this).save(
-                            usedCalibration.withGame(settings.gameSource),
-                        )
-                        recognition = settings.gameSource.recognize(
-                            frame,
-                            usedCalibration,
-                            tpl,
-                            settings.playerSide,
-                            settings.forcedSideToMove,
-                        )
-                        Log.i(
-                            TAG,
-                            "refined ok pieces=${recognition.occupied().size} " +
-                                "issues=${recognition.issues}",
-                        )
-                    } else if (chosen == null || !chosen.usable) {
-                        val reason = refined?.reason ?: "网格未对齐"
+                    if (incremental != null) {
+                        val moves = MoveInference.infer(previous.board, incremental.board)
+                        if (moves != null) {
+                            recognition = incremental
+                            usedCalibration = previousCal
+                            usedIncremental = true
+                            detectedText = describeMoves(previous.board, moves)
+                            Log.i(
+                                TAG,
+                                "incremental ok pieces=${incremental.occupied().size} " +
+                                    "moves=$detectedText",
+                            )
+                        }
+                    }
+                }
+
+                if (!usedIncremental) {
+                    // 逐份已保存定标识别打分，选最清晰的一份。
+                    val evaluated = CalibrationPicker.evaluate(
+                        frame,
+                        candidates,
+                        tpl,
+                        settings.playerSide,
+                        settings.forcedSideToMove,
+                        settings.gameSource,
+                    )
+                    val chosen = CalibrationPicker.best(evaluated)
+                    usedCalibration = chosen?.calibration ?: candidates.first()
+                    recognition = chosen?.recognition
+
+                    // 画面有遮罩/变暗时精修也救不回来，直接拒绝，别浪费 8 秒。
+                    val earlyScene = chosen?.recognition?.issues?.firstOrNull {
+                        it.contains("偏暗") || it.contains("遮挡")
+                    }
+                    if (earlyScene != null) {
                         main.post {
                             if (token == analysisToken) {
                                 hintView?.update(
-                                    usedCalibration, false, null, emptyList(), "",
-                                    "识别不可靠：$reason；请重新定标或调整网格",
+                                    usedCalibration, chosen.recognition.flipped,
+                                    null, emptyList(), "",
+                                    "识别不可靠：$earlyScene",
                                 )
                             }
                         }
                         return@Thread
                     }
+
+                    // 只有「真的没法用」才自动校正网格：只要候选可用、且不是
+                    // 网格类问题、局面也能开局，就直接分析。
+                    //
+                    // 过去的判据是「平均对齐置信度 ≥0.97 且 issues 为空」，但
+                    // issues 里常常只是「多余的马已丢弃」这种已经被超量修正
+                    // 处理干净的良性提示；而 alignmentMean 只取 NCC+OCR（不含
+                    // NN），象/将本来就到不了 0.97。于是每次点「分」都被判成
+                    // 未对齐，白跑一次最长 8 秒的精修，界面还误报「正在校正网格」。
+                    //
+                    // 局面不可开局（缺将/照面/双方同时被将）仍要精修：那通常
+                    // 就是网格差几个像素造成的，正是精修能救的场景。
+                    val needsRefine = chosen == null || !chosen.usable ||
+                        gridBroken(chosen.recognition) ||
+                        Fen.playableReason(chosen.recognition.board) != null
+                    if (needsRefine) {
+                        main.post {
+                            if (token == analysisToken) {
+                                hintView?.update(
+                                    usedCalibration, recognition?.flipped ?: false,
+                                    null, emptyList(), "",
+                                    "识别不可靠，正在自动校正网格…",
+                                )
+                            }
+                        }
+                        val seedCal = chosen?.calibration ?: usedCalibration
+                        val refined = try {
+                            CalibrationRefiner.refine(
+                                image = frame,
+                                start = seedCal,
+                                templates = tpl,
+                                maxSeconds = AUTO_REFINE_SECONDS,
+                                source = settings.gameSource,
+                                shouldCancel = {
+                                    cancelRequested || token != analysisToken || !isShowing
+                                },
+                            )
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "auto refine failed", t)
+                            null
+                        }
+                        if (refined != null && refined.reason == null) {
+                            usedCalibration = refined.calibration
+                            // 精修结果属于当前选中的游戏，带上归属再存。
+                            CalibrationStore(this).save(
+                                usedCalibration.withGame(settings.gameSource),
+                            )
+                            recognition = settings.gameSource.recognize(
+                                frame,
+                                usedCalibration,
+                                tpl,
+                                settings.playerSide,
+                                settings.forcedSideToMove,
+                            )
+                            Log.i(
+                                TAG,
+                                "refined ok pieces=${recognition.occupied().size} " +
+                                    "issues=${recognition.issues}",
+                            )
+                        } else if (chosen == null || !chosen.usable) {
+                            val reason = refined?.reason ?: "网格未对齐"
+                            main.post {
+                                if (token == analysisToken) {
+                                    hintView?.update(
+                                        usedCalibration, false, null, emptyList(), "",
+                                        "识别不可靠：$reason；请重新定标或调整网格",
+                                    )
+                                }
+                            }
+                            return@Thread
+                        }
+                    }
                 }
 
                 val result = recognition ?: return@Thread
                 if (cancelRequested || token != analysisToken) return@Thread
-                lastCalibration = usedCalibration
 
                 // 识别出足够多的棋子 → 刚才那一帧确实是棋盘，说明点「分」时
                 // 游戏就在前台。这时再确认一次包名，比单纯信任「点按钮那一刻
@@ -909,6 +1165,33 @@ class OverlayService : Service() {
                     return@Thread
                 }
 
+                // 局面通过全部闸门，才把这一帧记为「可信的上一帧」。
+                // 放在后面而不是识别一出来就记：否则一次被闸门拒掉的坏帧
+                // 会被下一轮的增量识别当成基准继续沿用。
+                lastCalibration = usedCalibration
+                lastSnapshot = result
+                lastAnalyzedSource = settings.gameSource
+                snapshotFromLive = false
+                // 这个局面已经跑过引擎，别让切前台时的自动分析再重复跑一次。
+                autoAnalysisKey = Fen.serialize(result.board, sideGuess.side)
+                liveResetBaseline()
+
+                // 用这张干净帧为本盘建立「棋子参考库」：之后实时跟随靠它把
+                // 每格字形和本盘已知的这批棋子比对，用整盘吻合度判断局面，
+                // 单帧读错不会累积成错位。
+                liveRefs = null
+                runCatching {
+                    val cleanProbe = settings.gameSource.probeFrame(frame, usedCalibration)
+                    liveRefs = LiveTracker.buildRefs(
+                        result.board, cleanProbe, result.flipped,
+                    )
+                    Log.i(TAG, "live refs built for ${liveRefs?.codes?.size ?: 0} piece kinds")
+                }.onFailure { Log.w(TAG, "build live refs failed", it) }
+
+                // 用户主动点「分」完成了一次干净识别：解除跟踪暂停，恢复跟随。
+                livePaused = false
+                liveFirstMismatchAt = 0L
+
                 val perspective = playerSide(result)
                 main.post {
                     if (token == analysisToken) {
@@ -966,7 +1249,7 @@ class OverlayService : Service() {
                     else -> null
                 }
                 val sideText = sideSummary(result, sideGuess.side, perspective)
-                val infoLines = ArrayList<String>(4).apply {
+                val infoLines = ArrayList<String>(5).apply {
                     add(if (scoreText.isEmpty()) "—" else scoreText)
                     add(notation ?: if (illegalBest) "着法非法" else "未给出着法")
                     add(
@@ -980,11 +1263,15 @@ class OverlayService : Service() {
                             append("${engineResult.elapsedMs.toInt()}ms")
                         },
                     )
+                    // 增量识别时告诉用户「这盘是怎么变成现在这样的」：
+                    // 只重识别变化的格子，再用规则反推出实际走过的着法。
+                    detectedText?.let { add("增量：$it") }
                     add(sideText)
                 }
 
                 main.post {
                     if (token == analysisToken) {
+                        suggestedMove = move
                         hintView?.update(
                             usedCalibration,
                             result.flipped,
@@ -1108,6 +1395,591 @@ class OverlayService : Service() {
         else -> nodes.toString()
     }
 
+    /**
+     * 识别结果是否属于「网格类问题」——只有这类才值得花时间自动校正。
+     *
+     * 「多余的马已丢弃」这种已经被超量修正处理干净的提示不算：棋盘本身
+     * 是对的，为它重跑精修既慢又会误报。
+     */
+    private fun gridBroken(recognition: Recognition): Boolean {
+        if (recognition.misaligned) return true
+        return recognition.issues.any {
+            it.contains("网格可能没对齐") ||
+                it.contains("已忽略") ||
+                it.contains("置信度过低")
+        }
+    }
+
+    /** 把反推出来的着法序列写成「红炮二平五，黑马8进7」这种可读文本。 */
+    private fun describeMoves(before: Board, moves: List<Move>): String {
+        if (moves.isEmpty()) return "局面未变化"
+        var board = before
+        val parts = ArrayList<String>(moves.size)
+        for (move in moves) {
+            val piece = board.at(move.from)
+            val who = if (Pieces.sideOf(piece) == Pieces.RED) "红" else "黑"
+            parts.add("$who${Notation.notate(board, move)}")
+            board = Rules.makeMove(board, move)
+        }
+        return parts.joinToString("，")
+    }
+
+    // ------------------------------------------------------------ 实时标注
+
+    /**
+     * 启动实时标注轮询。
+     *
+     * 只在「实时标注 + 棋子标注」都开着时运行；它不跑引擎、不做兵种分类，
+     * 只看帧差 + 合法着法，把走掉的那颗棋子的标注挪到落点。
+     */
+    private fun startLive() {
+        if (liveRunning) return
+        liveRunning = true
+        liveResetBaseline()
+        ScreenCaptureService.instance?.frameIntervalMs = LIVE_CAPTURE_INTERVAL_MS
+        val thread = HandlerThread("xq-live").also { it.start() }
+        liveThread = thread
+        val handler = Handler(thread.looper)
+        liveHandler = handler
+        handler.postDelayed(liveTick, LIVE_INTERVAL_MS)
+        Log.i(TAG, "live labels started")
+    }
+
+    private fun stopLive() {
+        if (!liveRunning) return
+        liveRunning = false
+        liveHandler?.removeCallbacksAndMessages(null)
+        liveThread?.quitSafely()
+        liveHandler = null
+        liveThread = null
+        ScreenCaptureService.instance?.frameIntervalMs =
+            ScreenCaptureService.DEFAULT_FRAME_INTERVAL_MS
+        liveResetBaseline()
+        Log.i(TAG, "live labels stopped")
+    }
+
+    private fun restartLiveIfNeeded() {
+        stopLive()
+        if (!settings.liveLabels || !settings.autoAnalyze) cancelAutoAnalysis()
+        if (settings.liveLabels && settings.showCellLabels && hintView != null) {
+            startLive()
+            // 刚打开实时/自动分析时，如果已经轮到玩家，直接补一次。
+            if (settings.autoAnalyze) {
+                val snapshot = lastSnapshot
+                val calibration = lastCalibration
+                if (snapshot != null && calibration != null) {
+                    maybeAutoAnalyse(snapshot, calibration)
+                }
+            }
+        }
+    }
+
+    private fun liveResetBaseline() {
+        liveBaseline = null
+        liveLastProbedSerial = -1L
+        liveFirstMismatchAt = 0L
+    }
+
+    /**
+     * 棋盘和画面持续对不上太长时，暂停跟踪并提示用户点「分」。
+     *
+     * 即使抓屏帧没更新（序号不变）也要检查：错位可能是在一次漏检后产生的，
+     * 画面此刻是静止的，等新帧可能永远等不到。
+     *
+     * **这里不做整盘识别**：识别只由用户点「分」主动触发，避免自动动作
+     * 擅自改掉局面。
+     */
+    private fun maybePauseLive(now: Long): Boolean {
+        if (liveFirstMismatchAt == 0L) return false
+        val mismatchedFor = now - liveFirstMismatchAt
+        if (mismatchedFor < LIVE_UNSYNC_AFTER_MS) return false
+        liveFirstMismatchAt = 0L
+        livePaused = true
+        Log.w(TAG, "live tracking lost ${mismatchedFor}ms, pause")
+        main.post {
+            if (!isShowing || busy) return@post
+            cancelAutoAnalysis()
+            overlayExtra = true
+            hintView?.setInfo(
+                listOf("正在重新对位…", "局面暂时对不上，稍候自动恢复；也可点「分」强制重识别"),
+                "实时跟随：暂停中",
+            )
+        }
+        return true
+    }
+
+    private val liveTick = object : Runnable {
+        override fun run() {
+            if (!liveRunning) return
+            try {
+                val active = settings.liveLabels && settings.showCellLabels &&
+                    isShowing && !busy && !editing &&
+                    overlayVisible && overlayAttached && gameInForeground &&
+                    !userTouching
+                if (active && !livePaused) {
+                    liveStep()
+                } else if (active && livePaused) {
+                    // 暂停后仍周期性比对：一旦棋盘和画面重新吻合就自动恢复，
+                    // 不必非等用户点「分」。
+                    if (maybeResumeLive()) {
+                        liveStep()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "live step failed", t)
+            } finally {
+                if (liveRunning) liveHandler?.postDelayed(this, LIVE_INTERVAL_MS)
+            }
+        }
+    }
+
+    /** 暂停状态下检查能否恢复；能恢复时清掉暂停标记并返回 true。 */
+    private fun maybeResumeLive(): Boolean {
+        val capture = ScreenCaptureService.instance ?: return false
+        val calibration = lastCalibration ?: return false
+        val snapshot = lastSnapshot ?: return false
+        val refs = liveRefs ?: return false
+        val source = settings.gameSource
+        if (lastAnalyzedSource != source) return false
+        if (calibration.imageWidth != capture.captureWidth ||
+            calibration.imageHeight != capture.captureHeight
+        ) {
+            return false
+        }
+
+        val probe = try {
+            capture.withLatestFrame { frame -> source.probeFrame(frame, calibration) }?.second
+        } catch (t: Throwable) {
+            null
+        } ?: return false
+
+        val score = LiveTracker.score(
+            snapshot.board, snapshot.flipped, probe, refs, source,
+        )
+        if (score < LIVE_RECOVER_SCORE) return false
+
+        livePaused = false
+        liveFirstMismatchAt = 0L
+        liveBaseline = probe
+        liveLastProbedSerial = capture.frameSerial
+        Log.i(TAG, "live resumed score=$score")
+        main.post {
+            if (!isShowing || busy) return@post
+            overlayExtra = true
+            hintView?.showLiveLabels(calibration, snapshot.flipped, snapshot.cells)
+            overlayExtra = false
+        }
+        return true
+    }
+
+    /**
+     * 一次轻量跟随。
+     *
+     * 两条证据：
+     * 1. **棋盘 vs 当前画面的占位**（主判据）：排除右下角标注区域后，只要
+     *    某格「棋盘说有子、画面是空」或反过来，就能发现走子。它不依赖上一帧，
+     *    所以漏掉一手也不会永久失联；
+     * 2. 与上一帧的指纹差异：用来给「吃子」消歧（落点一直有子，占位看不出变化）。
+     *
+     * 箭头/信息卡可见时，占位对比会被箭头污染，这时只用帧差（静态箭头互相
+     * 抵消）；实时标注清掉它们后再启用占位对比。棋盘和画面持续对不上、又解释
+     * 不了，就自动做一次整盘重同步。
+     */
+    private fun liveStep() {
+        val capture = ScreenCaptureService.instance ?: return
+        // 抓屏服务可能在 startLive 之后才启动/重启，这里再兜一次。
+        if (capture.frameIntervalMs != LIVE_CAPTURE_INTERVAL_MS) {
+            capture.frameIntervalMs = LIVE_CAPTURE_INTERVAL_MS
+        }
+        val calibration = lastCalibration ?: return
+        val snapshot = lastSnapshot ?: return
+        val source = settings.gameSource
+        if (lastAnalyzedSource != source) return
+        if (calibration.imageWidth != capture.captureWidth ||
+            calibration.imageHeight != capture.captureHeight
+        ) {
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+
+        // 同一张缓存帧不重复扫描：100ms 一次只是「看有没有新帧」。
+        // 画面静止时这一步几乎零开销。
+        val serialBefore = capture.frameSerial
+        if (serialBefore <= liveTrustAfterSerial) return
+        if (serialBefore == liveLastProbedSerial) {
+            // 帧没变；但如果棋盘早就和画面对不上，仍然要推进「暂停」计时。
+            maybePauseLive(now)
+            return
+        }
+
+        val probed = capture.withLatestFrame { frame -> source.probeFrame(frame, calibration) }
+            ?: return
+        val serial = probed.first
+        if (serial <= liveTrustAfterSerial) return
+        liveLastProbedSerial = serial
+        val probe = probed.second
+
+        val flipped = snapshot.flipped
+        fun normalize(index: Int): Int {
+            if (!flipped) return index
+            val x = Board.xOf(index)
+            val y = Board.yOf(index)
+            return Board.index(Board.COLS - 1 - x, Board.ROWS - 1 - y)
+        }
+        fun displayIndex(index: Int): Int = normalize(index)
+
+        val left = HashSet<Int>()
+        val arrived = HashSet<Int>()
+        val changed = HashSet<Int>()
+
+        // 1) 棋盘 vs 画面占位：不依赖上一帧，漏掉一步也能自己发现。
+        val probeCompare = !overlayExtra
+        if (probeCompare) {
+            for (display in 0 until Board.SIZE) {
+                val norm = normalize(display)
+                val expected = snapshot.board.at(norm) != Pieces.EMPTY
+                val actual = source.probeOccupied(probe.cells[display])
+                if (expected && !actual) {
+                    left.add(norm)
+                } else if (!expected && actual) {
+                    arrived.add(norm)
+                }
+            }
+        }
+
+        // 2) 与上一帧的指纹差异：静态箭头/标注会抵消，主要给吃子消歧。
+        val baseline = liveBaseline
+        if (baseline != null) {
+            val diff = Recognizer.diffFrames(baseline, probe)
+            for (i in diff.changed) changed.add(normalize(i))
+            for (i in diff.left) left.add(normalize(i))
+            for (i in diff.arrived) arrived.add(normalize(i))
+        }
+        changed.addAll(left)
+        changed.addAll(arrived)
+
+        // 棋盘开始变化：先把箭头/信息卡收掉。它们会正好压在落点棋子上，
+        // 污染整盘比对；等清掉之后的干净帧再判定这一步。
+        if (overlayExtra && (left.isNotEmpty() || arrived.isNotEmpty())) {
+            liveBaseline = null
+            liveLastProbedSerial = -1L
+            liveFirstMismatchAt = 0L
+            main.post {
+                if (!isShowing || busy) return@post
+                hintView?.showLiveLabels(calibration, snapshot.flipped, snapshot.cells)
+                overlayExtra = false
+                liveBaseline = null
+                liveLastProbedSerial = -1L
+                liveTrustAfterSerial = ScreenCaptureService.instance?.frameSerial ?: -1L
+            }
+            return
+        }
+
+        if (left.isEmpty() && arrived.isEmpty()) {
+            liveBaseline = probe
+            liveFirstMismatchAt = 0L
+            return
+        }
+
+        // 整盘吻合度判定：拿每格字形和**本盘已知的这批棋子**比对，看哪个合法
+        // 着法能解释出最吻合的布局。每帧独立判定，单帧读错不会累积。
+        val refs = liveRefs ?: return
+        val located = LiveTracker.locate(
+            board = snapshot.board,
+            flipped = snapshot.flipped,
+            probe = probe,
+            refs = refs,
+            source = source,
+            changed = true,
+        )
+        if (located == null || located.moves.isEmpty()) {
+            // 这一帧还解释不了（动画中、弹窗、或帧太早）：先看整盘是否其实
+            // 仍然吻合——吻合就只是「这帧没有可确认的着法」，不必暂停。
+            val best = LiveTracker.score(
+                snapshot.board, snapshot.flipped, probe, refs, source,
+            )
+            if (best >= LIVE_RECOVER_SCORE) {
+                liveBaseline = probe
+                liveFirstMismatchAt = 0L
+                return
+            }
+            Log.i(TAG, "live pending score=$best changed=${changed.size}")
+            if (liveFirstMismatchAt == 0L) liveFirstMismatchAt = now
+            maybePauseLive(now)
+            return
+        }
+        val moves = located.moves
+        if (busy || lastSnapshot !== snapshot) return
+
+        val updated = applyLiveMoves(snapshot, moves) ?: return
+        lastSnapshot = updated
+        snapshotFromLive = true
+        liveFirstMismatchAt = 0L
+        // 这一手已经落地，界面上那条提示不再有效。
+        suggestedMove = null
+
+        // 这一帧的棋盘内容已是新局面；标注区域被排除，可以直接当下一轮基准。
+        liveBaseline = probe
+        val clearedExtra = overlayExtra
+        if (clearedExtra) liveBaseline = null
+
+        Log.i(
+            TAG,
+            "live update: ${describeMoves(snapshot.board, moves)} " +
+                "score=${String.format(java.util.Locale.US, "%.3f", located.score)}",
+        )
+        main.post {
+            if (!isShowing || busy) return@post
+            hintView?.showLiveLabels(calibration, updated.flipped, updated.cells)
+            if (clearedExtra) {
+                // 箭头/信息卡已经清掉。只信任这之后新产生的帧：抓屏缓存里可能
+                // 还残留带箭头的旧帧，用序号精确挡住，而不是猜一个固定延时。
+                overlayExtra = false
+                liveBaseline = null
+                liveLastProbedSerial = -1L
+                liveTrustAfterSerial =
+                    ScreenCaptureService.instance?.frameSerial ?: serial
+            }
+        }
+
+        // 局面变了：上一手的引擎着法作废。如果现在轮到玩家，直接用新局面向
+        // 引擎求一手——不再抓帧/识别，识别只留作点「分」时的兜底。
+        cancelAutoAnalysis()
+        maybeAutoAnalyse(updated, calibration)
+    }
+
+    /**
+     * 把着法应用到上一帧的棋盘/标注上，生成新的快照。
+     *
+     * 实时标注不重新分类，直接沿用「起点那枚棋子」的兵种、阵营与置信度，
+     * 把它挪到落点；被吃的棋子连标注一起消失。
+     */
+    private fun applyLiveMoves(snapshot: Recognition, moves: List<Move>): Recognition? {
+        val board = snapshot.board.copy()
+        val cells = ArrayList<CellGuess>(Board.SIZE)
+        val byIndex = HashMap<Int, CellGuess>(Board.SIZE)
+        for (cell in snapshot.cells) {
+            val copy = CellGuess(
+                cell.x, cell.y, cell.piece, cell.confidence,
+                cell.runnerUp, cell.alignmentConfidence, cell.warm,
+            )
+            cells.add(copy)
+            byIndex[Board.index(cell.x, cell.y)] = copy
+        }
+        if (cells.size != Board.SIZE) return null
+
+        var lastMoverSide = -1
+        for (move in moves) {
+            val source = byIndex[move.from] ?: return null
+            val target = byIndex[move.to] ?: return null
+            val piece = source.piece
+            if (piece == Pieces.EMPTY) return null
+            lastMoverSide = Pieces.sideOf(piece)
+
+            target.piece = piece
+            target.confidence = source.confidence
+            target.runnerUp = source.runnerUp
+            target.alignmentConfidence = source.alignmentConfidence
+            target.warm = source.warm
+
+            source.piece = Pieces.EMPTY
+            source.confidence = 0f
+            source.runnerUp = Pieces.EMPTY
+            source.alignmentConfidence = 0f
+
+            board.setAt(move.to, piece)
+            board.setAt(move.from, Pieces.EMPTY)
+        }
+
+        val flipped = snapshot.flipped
+        // 轮走方按「实际走子顺序」推进：
+        // - 一步：最后走子的另一方；
+        // - 两步（当前最多两步）：走完两步仍回到批处理前的同一方，
+        //   用奇偶性判断，避免两步着法先后顺序推断错误时把轮走方也带偏。
+        val sideToMove = when {
+            moves.size == 1 && lastMoverSide >= 0 -> Pieces.otherSide(lastMoverSide)
+            moves.size % 2 == 0 -> snapshot.sideToMove
+            lastMoverSide >= 0 -> Pieces.otherSide(lastMoverSide)
+            else -> snapshot.sideToMove
+        }
+        val sideReason = "实时标注：按走子顺序推断"
+
+        val reuse = HashMap<Int, CellGuess>(Board.SIZE)
+        for (cell in cells) {
+            val dx = if (flipped) Board.COLS - 1 - cell.x else cell.x
+            val dy = if (flipped) Board.ROWS - 1 - cell.y else cell.y
+            reuse[Board.index(dx, dy)] = CellGuess(
+                dx, dy, cell.piece, cell.confidence,
+                cell.runnerUp, cell.alignmentConfidence, cell.warm,
+            )
+        }
+
+        return Recognition(
+            board,
+            cells,
+            emptyList(),
+            flipped,
+            false,
+            sideToMove,
+            sideReason,
+            reuse,
+            // 这一帧带着悬浮层，指纹不能用于下一次整盘识别；等下一次
+            // 「分」整盘识别成功后才会重新建立干净的基准。
+            emptyMap(),
+        )
+    }
+
+    // ------------------------------------------------------------ 自动分析
+
+    /**
+     * 取消当前自动分析。
+     *
+     * 局面一变（玩家/对手又走了一步）或者用户点了「分」，旧的着法就不再成立；
+     * token 让后台线程知道结果已作废，stop 让 UCI 引擎尽快结束搜索。
+     * 象眼无法中断，但结果同样会被 token 丢掉。
+     */
+    private fun cancelAutoAnalysis() {
+        synchronized(autoLock) { autoAnalysisToken++ }
+        EngineHolder.current?.stop()
+    }
+
+    /**
+     * 自动分析里的「我方」：**棋盘下方那一方**。
+     *
+     * 用户明确要求：下方就是自己的棋子，开局按屏幕方向判断执红还是执黑。
+     * 这里不复用「我执」设置，避免设置与真实方向不一致时，在对方回合误出招。
+     */
+    private fun livePlayerSide(recognition: Recognition): Int =
+        if (recognition.flipped) Pieces.BLACK else Pieces.RED
+
+    /**
+     * 轮到玩家时，直接用**实时跟踪到的局面**跑引擎，不做整盘识别。
+     *
+     * 识别只在用户点「分」时作为兜底；这里的局面来自逐手验证过的跟踪棋盘。
+     */
+    private fun maybeAutoAnalyse(recognition: Recognition, calibration: Calibration) {
+        if (!settings.liveLabels || !settings.autoAnalyze) return
+        if (livePaused) return
+        if (busy || editing || !isShowing || !overlayVisible || !gameInForeground) return
+        val perspective = livePlayerSide(recognition)
+        // 只在「轮到我方（棋盘下方）」时出招；对方回合一律不给提示。
+        if (recognition.sideToMove != perspective) return
+        if (recognition.issues.isNotEmpty()) return
+        if (Fen.playableReason(recognition.board) != null) return
+        if (!Rules.hasLegalMoves(recognition.board, recognition.sideToMove)) return
+        if (!EngineHolder.isAvailable(this, settings.engineKind)) return
+
+        val key = Fen.serialize(recognition.board, recognition.sideToMove)
+        val token = synchronized(autoLock) {
+            if (key == autoAnalysisKey) return
+            autoAnalysisKey = key
+            ++autoAnalysisToken
+        }
+        Log.i(TAG, "auto analyse side=${recognition.sideToMove} $key")
+
+        main.post {
+            if (token != autoAnalysisToken || !isShowing || busy) return@post
+            // 马上会画信息卡/箭头，实时跟随这期间只用帧差。
+            overlayExtra = true
+            val who = if (perspective == Pieces.RED) "红" else "黑"
+            hintView?.showCellLabels = settings.showCellLabels
+            hintView?.setInfo(
+                listOf("思考中…", "自动分析 · 我方执$who"),
+                sideSummary(recognition, recognition.sideToMove, perspective) + " · 自动",
+            )
+        }
+
+        Thread {
+            val outcome = try {
+                val engine = EngineHolder.get(this, settings)
+                engine.analyse(
+                    recognition.board,
+                    recognition.sideToMove,
+                    settings.movetimeMs,
+                    null,
+                )
+            } catch (t: Throwable) {
+                if (token == autoAnalysisToken) Log.w(TAG, "auto analyse failed", t)
+                null
+            }
+            if (token != autoAnalysisToken) return@Thread
+            main.post {
+                if (token != autoAnalysisToken || !isShowing || busy) return@post
+                if (outcome == null) {
+                    autoAnalysisKey = null
+                    overlayExtra = true
+                    hintView?.setInfo(
+                        listOf("自动分析失败", "点「分」识别兜底"),
+                        sideSummary(recognition, recognition.sideToMove, perspective) + " · 自动",
+                    )
+                } else {
+                    showAutoOutcome(recognition, calibration, outcome, perspective)
+                }
+            }
+        }.start()
+    }
+
+    /** 把自动分析结果画到悬浮层上（与手动分析的结果卡一致）。 */
+    private fun showAutoOutcome(
+        recognition: Recognition,
+        calibration: Calibration,
+        outcome: EngineOutcome,
+        perspective: Int,
+    ) {
+        val sideToMove = recognition.sideToMove
+        var move = outcome.bestMove
+        var illegal = false
+        if (move != null && !Rules.isLegalMove(recognition.board, move, sideToMove)) {
+            move = null
+            illegal = true
+        }
+        if (move == null) {
+            // 这次没给出可用着法：允许下一次局面检查/切换前台后重试。
+            autoAnalysisKey = null
+        }
+
+        val score = scoreText(outcome.scoreCp, outcome.mateIn, sideToMove, perspective)
+        val notation = move?.let { Notation.notate(recognition.board, it) }
+        val sideText = sideSummary(recognition, sideToMove, perspective) + " · 自动"
+        val notice = when {
+            illegal -> "引擎着法不在合法着法内，已忽略"
+            move == null -> "自动分析未给出着法（可点「分」重试）"
+            else -> null
+        }
+        val lines = ArrayList<String>(4).apply {
+            add(if (score.isEmpty()) "—" else score)
+            add(notation ?: if (illegal) "着法非法" else "未给出着法")
+            add(
+                buildString {
+                    outcome.depth?.let { append("深度 $it") }
+                    outcome.nodes?.let {
+                        if (isNotEmpty()) append(" · ")
+                        append("节点 ${formatNodes(it)}")
+                    }
+                    if (isNotEmpty()) append(" · ")
+                    append("${outcome.elapsedMs.toInt()}ms")
+                },
+            )
+            add(sideText)
+        }
+
+        overlayExtra = true
+        suggestedMove = move
+        hintView?.update(
+            calibration,
+            recognition.flipped,
+            move,
+            if (move == null) emptyList() else outcome.pv.drop(1),
+            score,
+            notice,
+            lines,
+            sideText,
+            cells = recognition.cells,
+        )
+        Log.i(TAG, "auto result ${notation ?: "none"} cp=${outcome.scoreCp} mate=${outcome.mateIn}")
+    }
+
     private fun cycleForcedSide() {
         // 先读最新设置：用户可能刚在主界面改了思考时间/线程，不能拿悬浮层
         // 打开时缓存的旧值把那些改动覆盖回去。
@@ -1117,6 +1989,8 @@ class OverlayService : Service() {
         )
         SettingsStore.save(this, settings)
         sideChip?.text = sideChipText(settings.forcedSideToMove)
+        // 圆片文案变了，实时标注的基准帧需要重取。
+        liveResetBaseline()
         toast("轮走方：${AnalysisSettings.sideLabel(settings.forcedSideToMove)}")
     }
 
@@ -1160,6 +2034,7 @@ class OverlayService : Service() {
         }
 
         editing = true
+        liveResetBaseline()
         workingCal = cal
         editStartCal = cal
         hint.calibration = cal
@@ -1190,6 +2065,9 @@ class OverlayService : Service() {
             // 手工微调的结果绑定到当前游戏，切游戏后仍能各自记住。
             CalibrationStore(this).save(it.withGame(settings.gameSource))
             lastCalibration = it
+            // 网格改过了，上一帧的格子指纹对不上当前网格，作废增量基准。
+            lastSnapshot = null
+            lastAnalyzedSource = null
         }
         exitEditMode()
         toast("定标已保存，点「分」分析")
@@ -1204,6 +2082,7 @@ class OverlayService : Service() {
     private fun exitEditMode() {
         editing = false
         editStartCal = null
+        liveResetBaseline()
         val hint = hintView
         hint?.editing = false
         hint?.onTranslate = null
@@ -1351,6 +2230,7 @@ class OverlayService : Service() {
                     startY = params.y
                     moved = false
                     downTime = SystemClock.elapsedRealtime()
+                    userTouching = true
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -1370,6 +2250,8 @@ class OverlayService : Service() {
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
+                    userTouching = false
+                    if (moved) liveResetBaseline()
                     if (!moved) {
                         val held = SystemClock.elapsedRealtime() - downTime
                         when {
@@ -1381,6 +2263,11 @@ class OverlayService : Service() {
                             else -> analyseNow()
                         }
                     }
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    userTouching = false
+                    liveResetBaseline()
                     return true
                 }
             }

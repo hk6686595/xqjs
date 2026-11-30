@@ -26,6 +26,8 @@ class SettingsActivity : Activity() {
     private lateinit var playerSide: Design.SegmentedControl
     private lateinit var forcedSide: Design.SegmentedControl
     private lateinit var labelsSwitch: Design.SwitchRow
+    private lateinit var liveSwitch: Design.SwitchRow
+    private lateinit var autoSwitch: Design.SwitchRow
     private lateinit var diagnosticSwitch: Design.SwitchRow
     private lateinit var learnedRow: Design.Row
     private lateinit var note: TextView
@@ -85,6 +87,10 @@ class SettingsActivity : Activity() {
             card.addView(Design.label(this, "显示与诊断"))
             labelsSwitch = Design.SwitchRow(this)
             card.addView(labelsSwitch)
+            liveSwitch = Design.SwitchRow(this)
+            card.addView(liveSwitch)
+            autoSwitch = Design.SwitchRow(this)
+            card.addView(autoSwitch)
             diagnosticSwitch = Design.SwitchRow(this)
             card.addView(diagnosticSwitch)
 
@@ -189,6 +195,20 @@ class SettingsActivity : Activity() {
             settings.showCellLabels,
         ) { checked ->
             if (!syncing) persist { it.copy(showCellLabels = checked) }
+        }
+        liveSwitch.bind(
+            "实时标注",
+            "走子后自动把标注跟过去；需常驻抓屏，耗电更高、也更易被游戏感知",
+            settings.liveLabels,
+        ) { checked ->
+            if (!syncing) persist { it.copy(liveLabels = checked) }
+        }
+        autoSwitch.bind(
+            "自动分析",
+            "对手走完、轮到你时直接用跟踪局面求一手；出错点「分」兜底（需先开实时标注）",
+            settings.autoAnalyze,
+        ) { checked ->
+            if (!syncing) persist { it.copy(autoAnalyze = checked) }
         }
         diagnosticSwitch.bind(
             "保存诊断帧",
