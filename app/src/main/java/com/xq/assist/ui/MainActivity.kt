@@ -674,7 +674,8 @@ class MainActivity : Activity() {
         for (intent in candidates) {
             try {
                 startActivity(intent)
-                status.text = "请在列表里找到「天天象棋助手」并打开「使用情况访问」"
+                status.text =
+                    "请在列表里找到「${getString(com.xq.assist.R.string.app_name)}」并打开「使用情况访问」"
                 return
             } catch (t: Throwable) {
                 // 试下一个

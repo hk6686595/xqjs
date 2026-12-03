@@ -2,6 +2,9 @@
 <!--
     自适应图标底层：墨玉底 + 一层斜向提亮，做出轻微的光照感。
     不画任何内容，内容全在前景层。
+
+    比前景的袍子（#4C7A66）整体更深一档，白色头像压在上面轮廓才清楚；
+    早期版本底色偏亮，人像在圆形遮罩边缘会糊在一起。
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
@@ -16,9 +19,9 @@
                 android:type="linear"
                 android:startX="0" android:startY="0"
                 android:endX="108" android:endY="108">
-                <item android:offset="0" android:color="#FF477562" />
-                <item android:offset="0.55" android:color="#FF35604F" />
-                <item android:offset="1" android:color="#FF24483B" />
+                <item android:offset="0" android:color="#FF3A6152" />
+                <item android:offset="0.55" android:color="#FF2C4F42" />
+                <item android:offset="1" android:color="#FF1C3830" />
             </gradient>
         </aapt:attr>
     </path>

@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    自适应图标前景：细棋盘格 + 一支指向右上的箭头。
+    自适应图标前景：诸葛亮头像（纶巾 + 金巾带 + 长须）。
 
-    棋盘格压到低透明度当纹理，箭头是实心象牙白，小尺寸下先看到「箭头」
-    再看清「棋盘」——这正是这个 App 干的事（读盘 → 给着法）。
-    所有内容收在中心 66dp 安全区内，圆形/方形/泪滴形遮罩都不会切到。
+    为什么用这个人像：App 叫「象棋军师」，军师的原型就是诸葛亮；
+    纶巾与长须是中国传统绘画里他最容易辨认的两个特征，比画一枚棋子
+    更能说明「这是给你支招的」。
+
+    构图约束（都是踩过坑的）：
+    - 所有内容收在中心 **68dp 安全区**（x/y 20..88）内。自适应图标在
+      圆形/圆角方形遮罩下只保证中心 66dp 可见，超出部分会被切掉——
+      第一版把纶巾顶画到 y=17，圆形遮罩直接削掉了半个头。
+    - 脸部、胡须用象牙白，袍子用中绿 `#4C7A66`：早期袍子也是浅色，
+      结果脸+须+袍连成一根白柱子，48px 下完全分不出轮廓。
+    - 五官只用深墨绿描线，不填色块，缩小后仍是「有眉眼」而不是黑点。
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
@@ -12,23 +20,75 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- 棋盘：4×4 细线，低透明度，只做纹理 -->
+    <!-- 袍 / 肩：中绿，与白须拉开层次 -->
     <path
-        android:strokeColor="#4DF2F7F1"
-        android:strokeWidth="1.8"
-        android:strokeLineCap="round"
-        android:pathData="M31,31 L77,31 M31,46.3 L77,46.3 M31,61.7 L77,61.7 M31,77 L77,77
-                          M31,31 L31,77 M46.3,31 L46.3,77 M61.7,31 L61.7,77 M77,31 L77,77" />
+        android:fillColor="#4C7A66"
+        android:pathData="M20,92 L20,88 Q20,80 34,77 L74,77 Q88,80 88,88 L88,92 Z" />
 
-    <!-- 箭头杆 -->
+    <!-- 衣领开口（比袍子再深一档） -->
     <path
-        android:strokeColor="#FFF3F6F0"
-        android:strokeWidth="9"
-        android:strokeLineCap="round"
-        android:pathData="M40,70 L59,51" />
+        android:fillColor="#3C6354"
+        android:pathData="M54,77 L46,92 L62,92 Z" />
 
-    <!-- 箭头头部 -->
+    <!-- 长须：宽度收到 19dp，让两侧脸颊露出来 -->
     <path
-        android:fillColor="#FFF3F6F0"
-        android:pathData="M71.5,38.5 L66.9,56.4 L54.1,43.6 Z" />
+        android:fillColor="#F2F5EF"
+        android:pathData="M44.5,55 L63.5,55 L63,66 L59.5,85 Q54,89 48.5,85 L45,66 Z" />
+
+    <!-- 脸 -->
+    <path
+        android:fillColor="#F2F5EF"
+        android:pathData="M42,38 L66,38 L66,49 Q66,61 54,61 Q42,61 42,49 Z" />
+
+    <!-- 下颌分隔线：不画这条，脸与须会糊成一片白 -->
+    <path
+        android:strokeColor="#4C7A66"
+        android:strokeWidth="2"
+        android:pathData="M44,56 Q54,61.5 64,56" />
+
+    <!-- 纶巾巾体 -->
+    <path
+        android:fillColor="#F2F5EF"
+        android:pathData="M37,42 L37,33 Q37,20 54,20 Q71,20 71,33 L71,42 Z" />
+
+    <!-- 巾带（金色横带） -->
+    <path
+        android:fillColor="#C9A96A"
+        android:pathData="M37,42 L37,32 L71,32 L71,42 Z" />
+
+    <!-- 左右飘带：只到 52，太长会被误读成耳朵 -->
+    <path
+        android:strokeColor="#F2F5EF"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M37,38 Q32.5,45 33.5,52" />
+    <path
+        android:strokeColor="#F2F5EF"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M71,38 Q75.5,45 74.5,52" />
+
+    <!-- 眉 -->
+    <path
+        android:strokeColor="#20463A"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M44,46 Q47.4,43.8 51,45.7" />
+    <path
+        android:strokeColor="#20463A"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M57,45.7 Q60.6,43.8 64,46" />
+
+    <!-- 眼：细长微垂，显得沉稳 -->
+    <path
+        android:strokeColor="#20463A"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M45,50.6 Q47.9,49.1 51,50.6" />
+    <path
+        android:strokeColor="#20463A"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M57,50.6 Q60.1,49.1 63,50.6" />
 </vector>
