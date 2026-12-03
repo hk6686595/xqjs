@@ -163,6 +163,14 @@ object Recognizer {
          * 天天象棋的浅木底会让空格也接近 1.0，所以这个判据**只在 JJ 启用**。
          */
         val diskRatio: Float,
+        /**
+         * 每个像素的亮度，与 [pixels] 一一对应、同一遍扫描算出。
+         *
+         * `toPatch` / `liveFeatures` 都需要逐像素亮度，早期实现是在 `sample`
+         * 里算一遍判空、再在它们里面重算一遍。满盘 90 格、每格约 76×76 像素，
+         * 等于把同一块像素的亮度算两遍。这里缓存下来直接复用。
+         */
+        val lum: FloatArray,
     )
 
     fun recognize(
@@ -200,7 +208,7 @@ object Recognizer {
             for (x in 0 until Board.COLS) {
                 val idx = Board.index(x, y)
                 val (cx, cy) = calibration.point(x, y, width, height)
-                val sample = sample(bitmap, cx, cy, radius)
+                val sample = sample(bitmap, cx, cy, radius, computeDisk = minDiskRatio > 0f)
                 if (sample == null) {
                     cells.add(CellGuess(x, y, Pieces.EMPTY, 0f))
                     continue
@@ -509,7 +517,8 @@ object Recognizer {
             ) {
                 continue
             }
-            val sample = sample(bitmap, sx, sy, radius) ?: continue
+            // 这里只做兵种分类，判空在上游已完成，木盘占比用不到。
+            val sample = sample(bitmap, sx, sy, radius, computeDisk = false) ?: continue
             val r = classifyCell(bitmap, sx, sy, radius, sample, templates, usePieceNet)
             if (best == null || r.confidence > best.confidence) best = r
         }
@@ -518,6 +527,7 @@ object Recognizer {
 
     private fun sample(
         bitmap: Bitmap, cx: Float, cy: Float, radius: Float,
+        computeDisk: Boolean = true,
     ): Sample? {
         val w = bitmap.width
         val h = bitmap.height
@@ -533,25 +543,34 @@ object Recognizer {
         // Bitmap 分配，一次识别 90 格、满盘精修要跑上百次识别，GC 压力很大。
         val px = IntArray(cw * ch)
         bitmap.getPixels(px, 0, cw, x0, y0, cw, ch)
+        val lum = FloatArray(cw * ch)
         var dark = 0
         var disk = 0
         var diskTotal = 0
         val r2 = radius * radius
         for (row in 0 until ch) {
             val dy = (y0 + row) - cy
+            val rowBase = row * cw
             for (col in 0 until cw) {
-                val p = px[row * cw + col]
-                if (PixelMath.luminance(p) < DARK_LUM) dark++
-                // 木盘占比只统计圆内，方形四角属于棋盘底纹会虚高。
-                val dx = (x0 + col) - cx
-                if (dx * dx + dy * dy <= r2) {
-                    diskTotal++
-                    if (PixelMath.isWarmDisk(p)) disk++
+                val p = px[rowBase + col]
+                // 亮度只算一次，判空与 toPatch 共用（过去要算两遍）。
+                val l = PixelMath.luminance(p)
+                lum[rowBase + col] = l
+                if (l < DARK_LUM) dark++
+                // 木盘判据只有 JJ 用得到；天天象棋直接跳过，省掉每像素的
+                // 圆内判定与 isWarmDisk 取色，内层循环约快一倍。
+                if (computeDisk) {
+                    // 木盘占比只统计圆内，方形四角属于棋盘底纹会虚高。
+                    val dx = (x0 + col) - cx
+                    if (dx * dx + dy * dy <= r2) {
+                        diskTotal++
+                        if (PixelMath.isWarmDisk(p)) disk++
+                    }
                 }
             }
         }
         val diskRatio = if (diskTotal > 0) disk.toFloat() / diskTotal else 0f
-        return Sample(px, cw, ch, dark.toFloat() / px.size, diskRatio)
+        return Sample(px, cw, ch, dark.toFloat() / px.size, diskRatio, lum)
     }
 
     /**
@@ -571,7 +590,8 @@ object Recognizer {
         val sw = sample.width
         val sh = sample.height
         if (sw < 4 || sh < 4) return null
-        val px = sample.pixels
+        // 亮度在 sample() 里已算好，直接复用；不再对同一像素重算一遍亮度。
+        val lum = sample.lum
         val out = FloatArray(size * size)
 
         // 预先算好每行/每列的划分边界，避免在内层循环里反复做浮点乘除。
@@ -593,7 +613,7 @@ object Recognizer {
                 for (y in y0 until y1) {
                     val rowBase = y * sw
                     for (x in x0 until x1) {
-                        sum += PixelMath.luminance(px[rowBase + x])
+                        sum += lum[rowBase + x]
                         n++
                     }
                 }
@@ -622,7 +642,8 @@ object Recognizer {
         val sw = sample.width
         val sh = sample.height
         if (sw < 4 || sh < 4) return null
-        val px = sample.pixels
+        // 复用 sample() 已算好的逐像素亮度，避免同一块像素再扫一遍。
+        val lum = sample.lum
         val out = FloatArray(size * size)
         val halfX = sw / 2
         val halfY = sh / 2
@@ -650,7 +671,7 @@ object Recognizer {
                     val end = if (y >= halfY) min(x1, halfX) else x1
                     var x = x0
                     while (x < end) {
-                        val value = PixelMath.luminance(px[rowBase + x])
+                        val value = lum[rowBase + x]
                         sum += value
                         if (value < DARK_LUM) dark++
                         n++
@@ -800,7 +821,7 @@ object Recognizer {
         emptyDarkRatioMax: Float = EMPTY_DARK_RATIO_MAX,
         minDiskRatio: Float = 0f,
     ): Boolean {
-        val sample = sample(bitmap, cx, cy, radius) ?: return true
+        val sample = sample(bitmap, cx, cy, radius, computeDisk = minDiskRatio > 0f) ?: return true
         return isSampleEmpty(sample, emptyDarkRatioMax, minDiskRatio)
     }
 
@@ -818,7 +839,8 @@ object Recognizer {
         emptyDarkRatioMax: Float = EMPTY_DARK_RATIO_MAX,
         minDiskRatio: Float = 0f,
     ): Pair<Boolean, FloatArray?> {
-        val sample = sample(bitmap, cx, cy, radius) ?: return true to null
+        val sample = sample(bitmap, cx, cy, radius, computeDisk = minDiskRatio > 0f)
+            ?: return true to null
         if (isSampleEmpty(sample, emptyDarkRatioMax, minDiskRatio)) return true to null
         return false to toPatch(sample, size)
     }

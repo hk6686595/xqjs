@@ -73,15 +73,6 @@ class OverlayService : Service() {
         private const val DIAG_ARCHIVE_KEEP = 20
 
         /**
-         * 多份定标择优的「明显更好」阈值。
-         *
-         * 分数 = 有子格数 + 平均对齐置信度 × 4，范围约 0…36。几份定标只差
-         * 十几像素时，分数差通常不足 0.5；不给这个下限，逐帧胜出者会随机
-         * 变化，标注网格就会跳。
-         */
-        private const val CAL_SCORE_EPS = 0.5f
-
-        /**
          * 实时跟随期间抓屏服务的缓存帧间隔。
          *
          * 跟随轮询只做 90 格像素采样（几毫秒），真正的成本在抓屏转 Bitmap；
@@ -240,6 +231,11 @@ class OverlayService : Service() {
      */
     @Volatile
     private var snapshotFromLive = false
+
+    /** 增量识别命中次数 / 整盘识别次数 / 最近一次识别耗时（ms），用于观察性能。 */
+    private var incrementalHits = 0
+    private var fullRecognitions = 0
+    private var lastRecognizeMs = 0L
 
     /**
      * 画面上是否叠着箭头/信息卡。
@@ -1472,6 +1468,7 @@ class OverlayService : Service() {
                 var usedCalibration = candidates.first()
                 var recognition: Recognition? = null
                 var usedIncremental = false
+                val recognizeStarted = System.nanoTime()
 
                 val previous = lastSnapshot
                 val previousCal = lastCalibration
@@ -1503,34 +1500,31 @@ class OverlayService : Service() {
                 }
 
                 if (!usedIncremental) {
-                    // 候选定标逐个做**廉价**识别打分（不精修）。
-                    // 每份候选都触发一次精修会把「点分」拖慢数倍。
-                    var bestScore = -1f
-                    for (cal in candidates) {
-                        if (cancelRequested || token != analysisToken) return@Thread
-                        val r = YoloRecognizer.recognize(
-                            frame,
-                            cal,
-                            det,
-                            settings.playerSide,
-                            settings.forcedSideToMove,
-                            checkScene = false,
-                        )
-                        // 这次识别实际用的定标（模板识别不会替换它，保留以防后续改动）。
-                        val effective = det.lastCalibration ?: cal
-                        val occupied = r.occupied()
-                        if (occupied.isEmpty()) continue
-                        // 择优判据：**有子格数**优先，其次看对齐质量。
-                        val resid = occupied.map { it.alignmentConfidence }.average().toFloat()
-                        val score = occupied.size + resid * 4f
-                        // 只有**明显**更好才换，避免几份相近定标之间逐帧乱跳。
-                        if (recognition == null || score > bestScore + CAL_SCORE_EPS) {
-                            bestScore = score
-                            usedCalibration = effective
-                            recognition = r
-                        }
+                    // 定标已收敛为「每游戏一份」，这里不再需要逐份打分择优。
+                    // 以前候选可能有多份，要逐个跑识别比较分数，且分数相近时
+                    // 还会来回跳；现在直接识别唯一的那份即可。
+                    val r = YoloRecognizer.recognize(
+                        frame,
+                        candidates.first(),
+                        det,
+                        settings.playerSide,
+                        settings.forcedSideToMove,
+                        checkScene = false,
+                    )
+                    if (r.occupied().isNotEmpty()) {
+                        usedCalibration = det.lastCalibration ?: candidates.first()
+                        recognition = r
                     }
                 }
+
+                lastRecognizeMs = (System.nanoTime() - recognizeStarted) / 1_000_000
+                if (usedIncremental) incrementalHits++ else fullRecognitions++
+                Log.i(
+                    TAG,
+                    "recognize ${lastRecognizeMs}ms incremental=$usedIncremental " +
+                        "hits=$incrementalHits full=$fullRecognitions " +
+                        "pieces=${recognition?.occupied()?.size ?: 0}",
+                )
 
                 // 所有候选定标都不可用：这时才精修网格，而且**只精修一次**。
                 //
@@ -2207,23 +2201,30 @@ class OverlayService : Service() {
                     )
                     appendLine("fen=${Fen.serialize(recognition.board, recognition.sideToMove)}")
                     appendLine("issues=${recognition.issues}")
-                    // 原始检测（阈值 0.10）：ncnn 与 PyTorch 的数值存在细微差异，
-                    // 出问题时需要确认「框到底有没有被检出、置信度多少」——
-                    // 只看归格后的结果不够，那一层已经过滤过一轮。
-                    runCatching {
-                        val rd = ensureDetector()
-                        if (rd != null) {
-                            val raw = rd.detect(bitmap, calibration, conf = 0.10f)
-                            appendLine("raw=${raw.size}")
-                            for (d in raw.sortedByDescending { it.confidence }.take(40)) {
-                                appendLine(
-                                    "  raw (${d.cellX},${d.cellY}) " +
-                                        "${Pieces.pieceName(d.piece)} " +
-                                        String.format("%.2f", d.confidence),
-                                )
-                            }
-                        }
-                    }.onFailure { appendLine("raw=error ${it.message}") }
+                    // 识别性能：最近一次耗时与增量/整盘命中比例。
+                    // 增量命中率高说明只重认了变化格；若这里有大量 full，
+                    // 说明快照条件（同游戏/同分辨率/非跟随快照）没满足。
+                    appendLine(
+                        "perf=recog:${lastRecognizeMs}ms " +
+                            "incremental:$incrementalHits full:$fullRecognitions",
+                    )
+                    // 逐格识别明细：直接把这次已有的结果打出来。
+                    //
+                    // 过去这里是再调一次 detect() 拿「原始检测」，但适配壳的
+                    // detect() 会重新跑一遍整盘识别（90 格 NCC+OCR+MLP），
+                    // 等于每次分析都多花一倍时间。模板识别的逐格置信度就在
+                    // recognition.cells 里，没有必要重算。
+                    val lowCells = recognition.cells
+                        .filter { it.piece != Pieces.EMPTY }
+                        .sortedBy { it.confidence }
+                        .take(40)
+                    appendLine("cells=${lowCells.size}（按置信度升序）")
+                    for (c in lowCells) {
+                        appendLine(
+                            "  (${c.x},${c.y}) ${Pieces.pieceName(c.piece)} " +
+                                String.format("%.2f", c.confidence),
+                        )
+                    }
                     // 规则纠正的明细：用户报「出现自动纠正」时，这两行直接告诉他
                     // 是哪几格、原来认成什么，不用再去翻 logcat。
                     val fixedCells = recognition.cells.filter { it.originalPiece != Pieces.EMPTY }
