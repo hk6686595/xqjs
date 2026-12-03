@@ -1,7 +1,6 @@
 package com.xq.assist.engine
 
 import android.content.Context
-import android.util.Log
 import java.io.File
 
 /**
@@ -20,32 +19,14 @@ object EngineHolder {
         val hashMb: Int,
     )
 
-    /**
-     * 引擎实例与其配置。
-     *
-     * 两者放在**同一个不可变对象**里，用一个 @Volatile 字段发布。
-     * 早期是两个独立的 @Volatile 字段，快速路径「先读 engine、再读 config」
-     * 之间没有原子性：线程 A 可能读到旧的 engine、却读到新的 config，
-     * 于是把已经被 close 掉的实例当成可用的返回出去，后续 analyse 会在
-     * 那个实例上重新 start 一个不再被任何人持有的进程（进程泄漏）。
-     */
-    private data class Held(val engine: AnalysisEngine, val config: Config)
+    @Volatile
+    private var engine: AnalysisEngine? = null
 
     @Volatile
-    private var held: Held? = null
-
-    /**
-     * 最近一次预热失败的原因。
-     *
-     * 早期 `warmUp` 用 `runCatching` 把启动失败整个吞掉，于是对话框里
-     * 永远拿不到真实原因，用户看到的只是「请先下载权重」这种误导文案。
-     */
-    @Volatile
-    var lastWarmUpError: String? = null
-        private set
+    private var config: Config? = null
 
     /** 当前生效的引擎；未创建时返回 null。 */
-    val current: AnalysisEngine? get() = held?.engine
+    val current: AnalysisEngine? get() = engine
 
     fun get(
         context: Context,
@@ -57,15 +38,18 @@ object EngineHolder {
             hashMb = settings.hashMb,
         )
 
-        // 快速路径：一次读取，engine 与 config 必然是同一次发布的配对。
-        held?.let { if (it.config == desired) return it.engine }
+        engine?.let { current ->
+            if (config == desired) return current
+        }
 
         synchronized(this) {
-            held?.let { if (it.config == desired) return it.engine }
-            held?.engine?.close()
+            val existing = engine
+            if (existing != null && config == desired) return existing
+            existing?.close()
 
             val created = create(context.applicationContext, desired)
-            held = Held(created, desired)
+            engine = created
+            config = desired
             return created
         }
     }
@@ -95,42 +79,45 @@ object EngineHolder {
      * 佳佳只随包提供 arm64 版本（参考项目也没构建 x86_64），所以模拟器上
      * 文件存在但 ABI 不对，必须实际检查文件是否存在来判断。
      */
-    fun isAvailable(context: Context, kind: EngineKind): Boolean = when {
-        kind.binaryName == null -> {
-            // 象眼：看 JNI 库能否加载。
-            com.xq.assist.engine.eleeye.EleeyeRunner.isAvailable
+    fun isAvailable(context: Context, kind: EngineKind): Boolean =
+        unavailableReason(context, kind) == null
+
+    /**
+     * 引擎不可用的**具体**原因；可用时返回 null。
+     *
+     * 之前只返回 Boolean，界面就把所有失败都归成「缺少 NNUE 权重」。
+     * 但最常见的情况其实是**引擎二进制没打进 APK**（jniLibs 为空），
+     * 权重下再多也没用 —— 用户照着提示重复下载，问题却一直不变。
+     */
+    fun unavailableReason(context: Context, kind: EngineKind): String? {
+        if (kind.binaryName == null) {
+            return if (com.xq.assist.engine.eleeye.EleeyeRunner.isAvailable) {
+                null
+            } else {
+                "象眼内核未能加载（libeleeye_jni.so 缺失或 ABI 不匹配）"
+            }
         }
-        kind.needsNnue -> {
-            val bin = File(context.applicationInfo.nativeLibraryDir, kind.binaryName)
-            bin.isFile && NnueAssets.isReady(context)
+        val bin = File(context.applicationInfo.nativeLibraryDir, kind.binaryName)
+        if (!bin.isFile) {
+            return "缺少「${kind.label}」引擎文件（${kind.binaryName}）" +
+                "—— 打包时未放入 jniLibs，重新下载权重无法解决"
         }
-        else -> File(context.applicationInfo.nativeLibraryDir, kind.binaryName).isFile
+        if (kind.needsNnue && !NnueAssets.isReady(context)) {
+            val f = NnueAssets.nnueFile(context)
+            return if (f.isFile) {
+                "NNUE 权重文件不完整（${f.length()} 字节，应 >10MB）：${f.absolutePath}"
+            } else {
+                "缺少 NNUE 权重，请先点「下载」"
+            }
+        }
+        return null
     }
 
     /** 后台预热：启动进程并加载权重，避免第一次点「分」等 1–3 秒。 */
     fun warmUp(context: Context, settings: AnalysisSettings = SettingsStore.load(context)) {
-        if (!isAvailable(context, settings.engineKind)) {
-            lastWarmUpError = when {
-                settings.engineKind.needsNnue -> "缺少 NNUE 权重"
-                else -> "「${settings.engineKind.label}」在当前设备不可用"
-            }
-            return
-        }
+        if (!isAvailable(context, settings.engineKind)) return
         val target = get(context, settings)
-        if (target.isReady()) {
-            lastWarmUpError = null
-            return
-        }
-        // 不再静默吞掉：启动失败（缺二进制 / exec 失败 / 握手超时）必须能被
-        // 界面拿到，否则用户只会看到「请先下载权重」这种与真实原因无关的提示。
-        try {
-            target.warmUp()
-            lastWarmUpError = null
-        } catch (t: Throwable) {
-            val reason = t.message ?: t.javaClass.simpleName
-            lastWarmUpError = reason
-            Log.w("XqEngine", "warm-up failed: $reason", t)
-        }
+        if (!target.isReady()) runCatching { target.warmUp() }
     }
 
     /** 引擎异常退出后重建。 */
@@ -139,16 +126,18 @@ object EngineHolder {
         settings: AnalysisSettings = SettingsStore.load(context),
     ): AnalysisEngine {
         synchronized(this) {
-            held?.engine?.close()
-            held = null
+            engine?.close()
+            engine = null
+            config = null
         }
         return get(context, settings)
     }
 
     fun close() {
         synchronized(this) {
-            held?.engine?.close()
-            held = null
+            engine?.close()
+            engine = null
+            config = null
         }
     }
 }

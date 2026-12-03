@@ -40,6 +40,12 @@ class Board(val cells: IntArray = IntArray(SIZE)) {
             }
             return b
         }
+
+        fun of(placements: List<Triple<Int, Int, Int>>): Board {
+            val b = Board()
+            for ((x, y, piece) in placements) b.cells[index(x, y)] = piece
+            return b
+        }
     }
 
     fun at(idx: Int): Int = cells[idx]
@@ -66,6 +72,20 @@ class Board(val cells: IntArray = IntArray(SIZE)) {
             }
         }
         return -1
+    }
+
+    fun pieceCount(): Int = cells.count { it != Pieces.EMPTY }
+
+    override fun toString(): String {
+        val sb = StringBuilder()
+        for (y in 0 until ROWS) {
+            for (x in 0 until COLS) {
+                sb.append(Pieces.code(at(x, y)) ?: ".")
+                sb.append(' ')
+            }
+            sb.append('\n')
+        }
+        return sb.toString()
     }
 
     override fun equals(other: Any?): Boolean =

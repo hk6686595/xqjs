@@ -9,9 +9,9 @@ import kotlin.math.abs
 /**
  * 实时局面跟踪：用「整盘吻合度」判断局面，而不是用帧差反推着法。
  *
- * ## 为什么换掉帧差反推
+ * ## 为什么不用「哪几格变了 → 反推着法」
  *
- * 旧做法是「哪几格变了 → 反推唯一合法着法」，两个致命弱点：
+ * 旧做法有两个致命弱点：
  * 1. **会累积**：一步没解释成功，后面的推理全部建立在错位棋盘上；
  * 2. **阈值脆弱**：落点被高亮/箭头/标注染色、边缘格擦边，都会让那一步
  *    判不出来，于是频繁暂停。
@@ -24,6 +24,13 @@ import kotlin.math.abs
  *
  * 整盘 90 格的总分让单格噪声几乎不影响结果；而错一步会让起点/落点两格
  * 明显不吻合，代价立刻显现。每帧独立判定，**不会累积**。
+ *
+ * ## 与识别算法的关系
+ *
+ * 这里**不认棋子类别**，只做「这格长得像不像本盘那枚棋子」。字形指纹来自
+ * [PixelProbe]（与 YOLO 无关的纯像素特征），参考库由一次成功的整盘识别
+ * 建立（[buildRefs]）。所以实时跟随期间完全不跑 YOLO 模型，每轮只有
+ * 90 格像素采样 + 几次增量求分。
  */
 object LiveTracker {
 
@@ -83,7 +90,7 @@ object LiveTracker {
             if (existing.size >= MAX_REFS_PER_CODE) return this
             // 已经和现有参考几乎一样就不重复占用名额。
             for (ref in existing) {
-                val s = Recognizer.signatureSimilarity(ref.shape, sample.shape)
+                val s = PixelProbe.signatureSimilarity(ref.shape, sample.shape)
                 if (s >= 0.98f) return this
             }
             val map = LinkedHashMap(byCode)
@@ -108,7 +115,7 @@ object LiveTracker {
     /** 用一张**干净**（悬浮层已摘掉）的帧为当前局面建立参考库。 */
     fun buildRefs(
         board: Board,
-        probe: Recognizer.FrameProbe,
+        probe: PixelProbe.FrameProbe,
         flipped: Boolean,
     ): Refs {
         val map = LinkedHashMap<Int, MutableList<Ref>>()
@@ -131,7 +138,7 @@ object LiveTracker {
     fun locate(
         board: Board,
         flipped: Boolean,
-        probe: Recognizer.FrameProbe,
+        probe: PixelProbe.FrameProbe,
         refs: Refs,
         source: GameSource,
         changed: Boolean,
@@ -256,11 +263,11 @@ object LiveTracker {
         return Evaluator.TwoPly(bestValue, bestMoves)
     }
 
-    /** 整盘吻合度（全部格子）。供诊断使用。 */
+    /** 整盘吻合度（全部格子）。供诊断与「是否仍然对得上」的判断使用。 */
     fun score(
         board: Board,
         flipped: Boolean,
-        probe: Recognizer.FrameProbe,
+        probe: PixelProbe.FrameProbe,
         refs: Refs,
         source: GameSource,
     ): Float = Evaluator(board, probe, refs, source, flipped).value()
@@ -276,7 +283,7 @@ object LiveTracker {
     fun absorb(
         board: Board,
         flipped: Boolean,
-        probe: Recognizer.FrameProbe,
+        probe: PixelProbe.FrameProbe,
         refs: Refs,
         source: GameSource,
     ): Refs {
@@ -290,7 +297,7 @@ object LiveTracker {
             // 留着也不加分，反而会稀释判据。
             val existing = out.byCode[piece]
             val similar = existing?.any { ref ->
-                Recognizer.signatureSimilarity(ref.shape, cell.signature) >= 0.80f
+                PixelProbe.signatureSimilarity(ref.shape, cell.signature) >= 0.80f
             } ?: false
             if (similar) {
                 out = out.withSample(piece, Ref(cell.signature, cell.warm))
@@ -310,7 +317,7 @@ object LiveTracker {
      */
     private class Evaluator(
         board: Board,
-        private val probe: Recognizer.FrameProbe,
+        private val probe: PixelProbe.FrameProbe,
         private val refs: Refs,
         private val source: GameSource,
         private val flipped: Boolean,
@@ -481,7 +488,7 @@ object LiveTracker {
             } else {
                 var best = -1f
                 for (ref in refsForPiece) {
-                    val shape = Recognizer.signatureSimilarity(ref.shape, cell.signature)
+                    val shape = PixelProbe.signatureSimilarity(ref.shape, cell.signature)
                     if (shape < 0f) continue
                     val v = shape * colorFactor(ref.warm, cell.warm)
                     if (v > best) best = v

@@ -14,6 +14,15 @@ object Rules {
 
     const val NATURAL_LIMIT_HALF_MOVES = 120
 
+    /**
+     * 子力超量时，置信度低于此值的那个判为误检、直接删除。
+     *
+     * 只用在「超量」场景：此时至少要删一个，删掉低置信的误检比把它改成
+     * 另一种棋子安全得多。真棋子被超量误判时通常分数不低（历史真车最低
+     * 0.41），而空位白点误检只有 0.11–0.38。
+     */
+    private const val LOW_CONF_DROP = 0.40f
+
     private val LINES = arrayOf(
         intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1),
     )
@@ -77,9 +86,272 @@ object Rules {
         return when (Pieces.typeOf(piece)) {
             Pieces.KING, Pieces.ADVISOR -> inPalace(side, x, y)
             Pieces.ELEPHANT -> (x to y) in ELEPHANT_POINTS[side]
-            Pieces.PAWN -> if (side == Pieces.RED) y <= 6 else y >= 3
+            Pieces.PAWN -> {
+                // 底线之后不可能有兵/卒。
+                val notBehind = if (side == Pieces.RED) y <= 6 else y >= 3
+                // **未过河时只能直走**，所以列号必为偶数。奇数列的兵/卒
+                // 只可能是过河后横走过来的 —— 这条以前漏了，导致
+                // 「黑车被认成黑卒」时摆出 x=1、y=4 这种不可能的局面，
+                // 皮卡鱼直接拒收（BLACK pawn(s) on invalid positions），
+                // 界面却只显示「引擎未给出着法 / 0ms」。
+                val ownSide = if (side == Pieces.RED) y >= 5 else y <= 4
+                notBehind && (!ownSide || x % 2 == 0)
+            }
             else -> true
         }
+    }
+
+    /**
+     * 按「位置合法性」纠正类别误判，返回纠正了几处。
+     *
+     * 为什么需要：YOLO 会把字形接近的棋子认错 —— 实测高发的是
+     * **馬 → 象**、**仕 → 相**。而象只能落在 7 个固定点，一旦把马认成象，
+     * 位置就「非法」，导致整个局面被判定为不可分析、直接中断。
+     *
+     * 这里不直接报错，而是先把非法棋子改成「在该位置合法」的类别：
+     * 马/车/炮可以在任何位置，所以它们是安全的兜底。只有当同阵营里
+     * 连兜底都不合法时才留原样，交给上层报告。
+     *
+     * 这个动作是**纯规则推断**，不引入猜测：象到不了的点，那它就不是象。
+     */
+    /**
+     * 一处类别纠正的记录。
+     *
+     * 这两个修复函数原来只返回「改了几处」，用户在悬浮层看到「已按规则纠正
+     * 2 处」却**不知道是哪两格**，没法判断该不该信任这一步的结论。
+     * 这里把 (格子, 原类别, 新类别, 原因) 一并带出来，供界面标注与日志用。
+     */
+    data class Fix(
+        /** 规范坐标（黑在上、红在下）下的格下标。 */
+        val index: Int,
+        val from: Int,
+        val to: Int,
+        val reason: String,
+    )
+
+    fun repairIllegalPlacements(
+        board: Board,
+        record: MutableList<Fix>? = null,
+        /**
+         * 该格模型的次优类别（没有就返回 [Pieces.EMPTY]）。
+         *
+         * 非法类别往往「错得接近」：车被认成卒、马被认成象，次优类别经常
+         * 就是真值。优先采用它，比按固定顺序猜（永远先试马）准得多 ——
+         * 后者会把一颗车改成马，虽然合法，局面仍然错。
+         */
+        runnerUp: ((Int) -> Int)? = null,
+        /** 该格置信度；配合 [minTrust] 判断「位置非法」是否其实只是误检。 */
+        confidence: ((Int) -> Float)? = null,
+        /**
+         * 低于这个置信度、且位置非法的棋子，**直接判为误检删除**，
+         * 而不是改成另一个类别。
+         *
+         * 用户实测过「空位被认成黑士 0.38」，旧逻辑会把它改成马 —— 于是
+         * 平白多出一颗子。空位、走子白点、河界文字都容易触发这种误检，
+         * 它们的共同点是**置信度低且落在不可能的位置**；而真棋子掉置信度
+         * 时位置通常是合法的（比如边角的车），不该删。
+         */
+        minTrust: Float = 0.45f,
+    ): Int {
+        var fixed = 0
+        for (idx in board.cells.indices) {
+            val piece = board.cells[idx]
+            if (piece == Pieces.EMPTY) continue
+            val x = Board.xOf(idx)
+            val y = Board.yOf(idx)
+            if (piecePlacementLegal(piece, x, y)) continue
+
+            // 低置信 + 位置非法 → 大概率是空位/文字被误检，直接删掉
+            if (confidence != null && confidence(idx) < minTrust) {
+                board.set(x, y, Pieces.EMPTY)
+                record?.add(Fix(idx, piece, Pieces.EMPTY, "低置信且位置非法，判为误检"))
+                fixed++
+                continue
+            }
+
+            val side = Pieces.sideOf(piece)
+            var replacement = Pieces.EMPTY
+
+            // 1) 模型自己的次优类别：同阵营且在该点合法就直接采用
+            val alt = runnerUp?.invoke(idx) ?: Pieces.EMPTY
+            if (alt != Pieces.EMPTY && alt != piece &&
+                Pieces.sideOf(alt) == side && piecePlacementLegal(alt, x, y)
+            ) {
+                replacement = alt
+            }
+
+            // 2) 退路：在「字形相近」的类别里找合法替代，
+            //    避免把象改成炮这种离谱修正
+            if (replacement == Pieces.EMPTY) {
+                val alternatives = intArrayOf(
+                    Pieces.HORSE, Pieces.ROOK, Pieces.CANNON, Pieces.PAWN,
+                )
+                for (kind in alternatives) {
+                    val candidate = Pieces.pieceOf(side, kind)
+                    if (piecePlacementLegal(candidate, x, y)) {
+                        replacement = candidate
+                        break
+                    }
+                }
+            }
+
+            if (replacement != Pieces.EMPTY) {
+                board.set(x, y, replacement)
+                record?.add(Fix(idx, piece, replacement, "该点不可能是${KIND_NAMES[Pieces.typeOf(piece)]}"))
+                fixed++
+            }
+        }
+        return fixed
+    }
+
+    /**
+     * 按「子力上限」纠正类别误判，返回纠正了几处。
+     *
+     * 与 [repairIllegalPlacements] 互补：那一条只能抓「位置非法」，而
+     * **车↔马互认在位置上永远合法**（两者都能去任何一点），抓不到。
+     * 但每种棋子的数量是硬上限：车马炮各 2 个、仕象各 2 个、兵 5 个。
+     * 用户实测遇到过「红车被认成红马」，那一行就会出现 3 个马 —— 这正是
+     * 可以纯靠规则发现的矛盾。
+     *
+     * 修法：某类超量时，把**置信度最低**的那几个改成同阵营里数量还欠缺、
+     * 且位置合法的相近兵种（车/马/炮互为近形）。只在同阵营内替换，
+     * 绝不跨颜色 —— 颜色判断几乎不会错（实测整盘 100% 正确）。
+     *
+     * @param confidence 可选的 (格下标 -> 置信度)，用来决定改哪一个
+     */
+    fun repairOverCount(
+        board: Board,
+        confidence: (Int) -> Float = { 1f },
+        record: MutableList<Fix>? = null,
+        /**
+         * 该格模型的次优类别（没有就返回 [Pieces.EMPTY]）。
+         *
+         * 这一步和 [repairIllegalPlacements] 同样关键：原来只按固定顺序猜
+         * （车/马/炮里永远先试马），于是「车被认成卒」会被改成**马** ——
+         * 从错误的卒改成错误的马，两次都错，而次优类别往往就是车。
+         */
+        runnerUp: ((Int) -> Int)? = null,
+    ): Int {
+        var fixed = 0
+        val kinds = intArrayOf(
+            Pieces.ROOK, Pieces.HORSE, Pieces.CANNON,
+            Pieces.ELEPHANT, Pieces.ADVISOR, Pieces.PAWN, Pieces.KING,
+        )
+        for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+            for (kind in kinds) {
+                val limit = pieceTypeLimit(kind)
+                val at = ArrayList<Int>()
+                for (idx in board.cells.indices) {
+                    val p = board.cells[idx]
+                    if (p == Pieces.EMPTY) continue
+                    if (Pieces.sideOf(p) != side || Pieces.typeOf(p) != kind) continue
+                    at.add(idx)
+                }
+                if (at.size <= limit) continue
+                // 超出上限的数量，从置信度最低的开始改
+                at.sortBy { confidence(it) }
+                var excess = at.size - limit
+                for (idx in at) {
+                    if (excess <= 0) break
+                    val x = Board.xOf(idx)
+                    val y = Board.yOf(idx)
+                    val wrong = board.cells[idx]
+                    // 低置信的超量棋子多半是**误检**（空位白点、河界文字），
+                    // 直接删掉，而不是「改成另一种棋子」—— 后者会凭空造子：
+                    // 实测空位误检成士 0.11、士超量后被改成车，局面里就多了
+                    // 一辆根本不存在的车；真马 0.56 被改成车同理。
+                    // 真棋子的置信度通常远高于这个门槛。
+                    if (confidence(idx) < LOW_CONF_DROP) {
+                        board.set(x, y, Pieces.EMPTY)
+                        record?.add(Fix(idx, wrong, Pieces.EMPTY, "低置信误检，直接删除"))
+                        fixed++
+                        excess--
+                        continue
+                    }
+                    fun freeCount(cand: Int): Int {
+                        var n = 0
+                        for (j in board.cells.indices) if (board.cells[j] == cand) n++
+                        return n
+                    }
+                    // 1) 优先用模型自己的次优类别：车被认成卒时，次优常是车，
+                    //    这样能一步改到真值，而不是按固定顺序改成马。
+                    var replacement = Pieces.EMPTY
+                    val alt = runnerUp?.invoke(idx) ?: Pieces.EMPTY
+                    if (alt != Pieces.EMPTY && alt != wrong &&
+                        Pieces.sideOf(alt) == side &&
+                        piecePlacementLegal(alt, x, y) &&
+                        freeCount(alt) < pieceTypeLimit(Pieces.typeOf(alt))
+                    ) {
+                        replacement = alt
+                    }
+                    // 2) 退路：同阵营里「还有空位」的相近兵种（车/马/炮优先）
+                    if (replacement == Pieces.EMPTY) {
+                        for (altKind in intArrayOf(
+                            Pieces.HORSE, Pieces.ROOK, Pieces.CANNON, Pieces.PAWN,
+                        )) {
+                            if (altKind == kind) continue
+                            val cand = Pieces.pieceOf(side, altKind)
+                            if (!piecePlacementLegal(cand, x, y)) continue
+                            if (freeCount(cand) >= pieceTypeLimit(altKind)) continue
+                            replacement = cand
+                            break
+                        }
+                    }
+                    if (replacement != Pieces.EMPTY) {
+                        board.set(x, y, replacement)
+                        record?.add(
+                            Fix(
+                                idx, wrong, replacement,
+                                "${KIND_NAMES[kind]}超出上限（${at.size} 个，最多 $limit）",
+                            ),
+                        )
+                        fixed++
+                        excess--
+                    }
+                }
+            }
+        }
+        return fixed
+    }
+
+    /**
+     * 低置信的兵/卒，若**次优类别是车**，改回车。
+     *
+     * 楚河汉界四个字压在格子上时，YOLO 会把「車」认成「卒」且分数极低
+     * （实测同一格同时有 卒 0.17 / 车 0.24 两个框，归格取错了低的那个）。
+     * 这类错误既不超子力上限、位置也合法，前面三条规则都抓不到。
+     *
+     * 条件故意收得很窄，避免误伤真卒：
+     * - 置信度 < [maxConf]（真卒通常 0.6 以上）
+     * - 次优类别必须是**同阵营的车**（不是马/炮/象）
+     * - 车在该点合法、且该方车数没到 2 个
+     */
+    fun repairLowConfidencePawn(
+        board: Board,
+        confidence: (Int) -> Float,
+        runnerUp: (Int) -> Int,
+        record: MutableList<Fix>? = null,
+        maxConf: Float = 0.30f,
+    ): Int {
+        var fixed = 0
+        for (idx in board.cells.indices) {
+            val pawn = board.cells[idx]
+            if (pawn == Pieces.EMPTY || Pieces.typeOf(pawn) != Pieces.PAWN) continue
+            if (confidence(idx) >= maxConf) continue
+            val rook = runnerUp(idx)
+            if (rook == Pieces.EMPTY || Pieces.typeOf(rook) != Pieces.ROOK) continue
+            if (Pieces.sideOf(rook) != Pieces.sideOf(pawn)) continue
+            val x = Board.xOf(idx)
+            val y = Board.yOf(idx)
+            if (!piecePlacementLegal(rook, x, y)) continue
+            var count = 0
+            for (j in board.cells.indices) if (board.cells[j] == rook) count++
+            if (count >= pieceTypeLimit(Pieces.ROOK)) continue
+            board.set(x, y, rook)
+            record?.add(Fix(idx, pawn, rook, "低置信卒，次优为车"))
+            fixed++
+        }
+        return fixed
     }
 
     /** 棋子是否落在合法区域；返回第一个原因或 null。 */
@@ -105,6 +377,11 @@ object Rules {
             if (kind == Pieces.PAWN) {
                 if (side == Pieces.RED && y > 6) return "红兵退到了己方底线后"
                 if (side == Pieces.BLACK && y < 3) return "黑卒退到了己方底线后"
+                // 未过河只能直走 → 奇数列不可能。与 piecePlacementLegal 一致。
+                val ownSide = if (side == Pieces.RED) y >= 5 else y <= 4
+                if (ownSide && x % 2 != 0) {
+                    return "${sideName(side)}方${KIND_NAMES[kind]}在不可能的位置（未过河却在奇数列）"
+                }
             }
         }
         for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {

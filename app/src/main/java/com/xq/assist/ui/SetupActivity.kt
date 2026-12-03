@@ -1,31 +1,30 @@
 package com.xq.assist.ui
 
 import android.app.Activity
-import android.graphics.Color
+import android.graphics.Bitmap
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import com.xq.assist.capture.Calibration
-import com.xq.assist.capture.CalibrationRefiner
 import com.xq.assist.capture.CalibrationStore
-import com.xq.assist.capture.TemplateSet
+import com.xq.assist.capture.YoloDetector
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.service.ScreenCaptureService
 
 /**
  * 定标页：抓一帧当前画面 → 点左上/右下两个交叉点 →（自动微调）→ 保存。
  *
- * 两点放好后仍可拖动角点微调，网格实时更新。自动微调只在「新点完两点」时
- * 触发；拖动不会触发，避免和手动调整互相覆盖。
+ * 页面结构与旧项目（模板匹配版）一致，但「自动微调」换了实现：旧版要跑
+ * 80 组网格搜索（5–15 秒），这里只用 YOLO 检测一次（0.2–1 秒）把检测框
+ * 中心拟合回真实网格。**保存始终可用**：微调失败时保留用户点的两点，
+ * 不能把它一起禁掉，否则用户会以为定标坏了。
  *
- * **保存始终可用**：微调可能跑十几秒，不能把保存按钮一起禁掉，否则用户会
- * 以为定标坏了。
+ * 放大按钮保留：截图缩小到约 0.37 倍显示时，指尖 1px 对应原图 2.7px，
+ * 对准交叉点需要它。
  */
 class SetupActivity : Activity() {
 
@@ -33,55 +32,31 @@ class SetupActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var stepChip: TextView
     private lateinit var btnGrab: TextView
-    private lateinit var btnSave: TextView
     private lateinit var btnRefine: TextView
+    private lateinit var btnZoom: TextView
     private lateinit var btnReset: TextView
-    private lateinit var btnCancelRefine: TextView
-    private lateinit var secondaryBar: LinearLayout
+    private lateinit var btnSave: TextView
 
-    private var templates: TemplateSet? = null
+    /** 自动微调进行中（YOLO 检测一次即可，通常 0.2–1 秒）。 */
     private var refining = false
-    private var refineStarted = 0L
-
-    @Volatile
-    private var refineCancelled = false
-
-    @Volatile
-    private var pickGeneration = 0
-
-    private val ui = Handler(Looper.getMainLooper())
-    private val tick = object : Runnable {
-        override fun run() {
-            if (!refining) return
-            val seconds = ((SystemClock.elapsedRealtime() - refineStarted) / 1000).toInt()
-            status.text = "正在自动微调… 已用 ${seconds}s；当前网格随时可以先保存"
-            ui.postDelayed(this, 1000)
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         view = CalibrationView(this)
-        view.onCalibrationChanged = { cal, autoRefine ->
-            pickGeneration++
-            when {
-                cal == null -> {
-                    ui.removeCallbacks(tick)
-                    setStep("①", "点棋盘【左上角】的交叉点")
-                }
-                autoRefine -> {
-                    setStep("②", "两点已定，正在自动微调…")
-                    refineAsync(cal, pickGeneration)
-                }
-                else -> {
-                    // 手动拖动：停掉耗时提示，后台那次精修的结果会被丢弃
-                    ui.removeCallbacks(tick)
-                    setStep("③", "已手动调整；可直接保存，或重新自动微调")
-                }
-            }
+        view.onCalibrationChanged = { cal, _ ->
+            renderSaveState(cal != null)
+            setStep(
+                if (cal == null) "①" else "②",
+                if (cal == null) {
+                    "依次点击棋盘【左上角】【右下角】的交叉点"
+                } else {
+                    "网格已就绪，点「保存定标」"
+                },
+            )
         }
-
+        view.onZoomChanged = { zoom ->
+            btnZoom.text = if (zoom > 1.01f) "复位" else "放大"
+        }
         setContentView(build())
     }
 
@@ -160,40 +135,43 @@ class SetupActivity : Activity() {
                 Design.dp(this@SetupActivity, 12f))
         }
 
-        // 次级操作收成一行小胶囊，主操作单独一行占满宽度。
-        secondaryBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // 次级操作分两行、每行两个，主操作单独一行占满宽度。
+        //
+        // 四个挤一行时每格只有约四分之一屏宽，「重新抓取」「自动微调」这种
+        // 四字标签放不下（先被挤出屏幕、等分后变成文字截断，都是用户实测）。
+        // 两行之后每格宽度翻倍，字号和文案都不用动。
+        val secondaryBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
         btnGrab = Design.chip(this, "重新抓取").apply { setOnClickListener { capture() } }
-        btnRefine = Design.chip(this, "自动微调").apply {
+        btnRefine = Design.chip(this, "自动微调").apply { setOnClickListener { refine() } }
+        btnZoom = Design.chip(this, "放大").apply {
             setOnClickListener {
-                val cal = view.calibration ?: return@setOnClickListener
-                pickGeneration++
-                refineAsync(cal, pickGeneration)
+                val zoomed = view.currentZoom() > 1.01f
+                view.setZoom(if (zoomed) 1f else 2.5f)
+                if (!zoomed) {
+                    setStep("②", "已放大：拖动空白处平移，双指也可缩放")
+                }
             }
         }
         btnReset = Design.chip(this, "重选").apply {
             setOnClickListener {
-                pickGeneration++
-                ui.removeCallbacks(tick)
                 view.resetPicks()
-                setStep("①", "点棋盘【左上角】的交叉点")
+                setStep("①", "依次点击棋盘【左上角】【右下角】的交叉点")
             }
         }
-        btnCancelRefine = Design.chip(this, "取消微调", filled = true).apply {
-            visibility = View.GONE
-            setOnClickListener {
-                refineCancelled = true
-                visibility = View.GONE
-                status.text = "正在取消自动微调…（当前网格保持不变）"
-            }
-        }
-        for (chip in listOf(btnGrab, btnRefine, btnReset, btnCancelRefine)) {
-            secondaryBar.addView(chip, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { marginEnd = Design.dp(this@SetupActivity, 8f) })
-        }
+        secondaryBar.addView(
+            chipRow(listOf(btnGrab, btnRefine)),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = Design.dp(this@SetupActivity, 8f) },
+        )
+        secondaryBar.addView(
+            chipRow(listOf(btnZoom, btnReset)),
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         panel.addView(secondaryBar, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { bottomMargin = Design.dp(this@SetupActivity, 10f) })
@@ -202,7 +180,39 @@ class SetupActivity : Activity() {
         panel.addView(btnSave, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ))
+        renderSaveState(false)
+        // 还没有画面/定标时不能自动微调
+        disable(btnRefine, true)
         return panel
+    }
+
+    /**
+     * 一行等分的胶囊按钮。
+     *
+     * 用 weight 均分而不是按文字长度排：宽度不够时按权重压缩，最坏是
+     * 文字截断，不会整块跑到屏幕外（原来 WRAP_CONTENT 横排就会）。
+     */
+    private fun chipRow(chips: List<TextView>): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            for ((index, chip) in chips.withIndex()) {
+                chip.isSingleLine = true
+                addView(chip, LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                ).apply {
+                    // 最后一项不留右边距，否则右侧多出一条空隙、看起来没对齐
+                    if (index < chips.lastIndex) {
+                        marginEnd = Design.dp(this@SetupActivity, 8f)
+                    }
+                })
+            }
+        }
+
+    /** 未选出两个点前，主按钮压暗但仍可点（点了会提示，而不是「按不动」）。 */
+    private fun renderSaveState(ready: Boolean) {
+        btnSave.isEnabled = true
+        btnSave.alpha = if (ready) 1f else 0.45f
     }
 
     private fun setStep(marker: String, text: String) {
@@ -215,105 +225,100 @@ class SetupActivity : Activity() {
         if (view.bitmap == null) capture()
     }
 
-    override fun onDestroy() {
-        refineCancelled = true
-        pickGeneration++
-        ui.removeCallbacks(tick)
-        super.onDestroy()
-    }
-
     private fun capture() {
         val service = ScreenCaptureService.instance
         if (service == null) {
-            status.text = "请先回主界面「开始抓屏」并允许录屏"
+            setStep("!", "请先回主界面「开始抓屏」并允许录屏")
             return
         }
-        status.text = "正在抓取画面…"
+        setStep("…", "正在抓取画面…")
         Thread {
             val bmp = service.captureFrame()
             runOnUiThread {
                 if (bmp == null) {
-                    status.text = "抓帧失败：${service.lastError ?: "未知原因"}"
+                    setStep("!", "抓帧失败：${service.lastError ?: "未知原因"}")
+                    return@runOnUiThread
+                }
+                view.bitmap = bmp
+                disable(btnRefine, false)
+                // 该游戏此前定过标就先铺上去，方便在原位置微调，
+                // 而不是每次都从两个空点开始重标。
+                val source = SettingsStore.load(this).gameSource
+                val existing = CalibrationStore(this).loadForGame(source).firstOrNull()
+                if (existing != null) {
+                    view.applyCalibration(existing)
+                    renderSaveState(true)
+                    setStep("②", "已载入「${source.label}」的旧定标，可微调或重新点两点")
                 } else {
-                    view.bitmap = bmp
-                    btnRefine.isEnabled = false
-                    btnRefine.alpha = 0.45f
-                    setStep("①", "点棋盘【左上角】的交叉点")
+                    renderSaveState(false)
+                    setStep("①", "依次点击棋盘【左上角】【右下角】的交叉点")
                 }
             }
         }.start()
     }
 
     /**
-     * 后台自动精修；期间「保存」保持可用，只禁用抓取/微调/重选。
+     * 自动微调：用模板识别的对齐质量搜索把定标校正到真实网格。
      *
-     * 80 组全分辨率识别在手机上约 5–15 秒（PC 版 10–35 秒），所以必须放后台。
+     * 模板方案与 YOLO 的本质差异：YOLO 的检测框自带棋子位置，可以「框心 ->
+     * 交叉点」做最小二乘；模板方案是**按定标取样**，网格错了就认不准，
+     * 所以只能用 [CalibrationRefiner] 在网格附近搜索，直到局面合法且对齐
+     * 平均置信度达标。这条路与旧项目（模板匹配版）完全一致。
+     *
+     * 锚点不足/未达标时**必须放弃**：拟合出的网格可能整体偏一格（棋子还在，
+     * 但都标错行），那种结果比手动点偏更糟。
      */
-    private fun refineAsync(start: Calibration, generation: Int) {
-        if (refining) {
-            status.text = "已有一次自动微调在进行，请稍候（或直接保存）"
+    private fun refine() {
+        if (refining) return
+        val bitmap = view.bitmap ?: return
+        val start = view.calibration
+        if (start == null) {
+            setStep("!", "先点棋盘左上角与右下角两个交叉点，再自动微调")
             return
         }
-        val bitmap = view.bitmap ?: return
         refining = true
-        refineCancelled = false
-        refineStarted = SystemClock.elapsedRealtime()
         disable(btnGrab, true)
         disable(btnRefine, true)
         disable(btnReset, true)
-        btnCancelRefine.visibility = View.VISIBLE
         // 保存不禁用：用户随时可以把当前网格定下来
-        ui.post(tick)
+        setStep("…", "正在自动微调（模板对齐搜索，可能需要几秒）…")
 
         Thread {
-            var result: CalibrationRefiner.Result? = null
+            var refined: Calibration? = null
             var error: String? = null
             try {
-                val source = SettingsStore.load(this@SetupActivity).gameSource
-                val tpl = templates ?: TemplateSet.load(assets, source).also { templates = it }
-                result = CalibrationRefiner.refine(
-                    image = bitmap,
-                    start = start,
-                    templates = tpl,
-                    source = source,
-                    maxSeconds = CalibrationRefiner.DEFAULT_MAX_SECONDS,
-                    shouldCancel = {
-                        refineCancelled || generation != pickGeneration
-                    },
-                )
+                val source = SettingsStore.load(this).gameSource
+                val detector = YoloDetector.forSource(applicationContext, source)
+                if (detector == null) {
+                    error = "识别模板未就绪"
+                } else {
+                    detector.load()
+                    val result = detector.refineCalibration(bitmap, start)
+                    if (result.calibration != start) {
+                        refined = result.calibration
+                    } else if (result.reason != null) {
+                        error = result.reason
+                    }
+                    detector.release()
+                }
             } catch (t: Throwable) {
                 error = t.message
             }
 
             runOnUiThread {
                 refining = false
-                ui.removeCallbacks(tick)
                 disable(btnGrab, false)
                 disable(btnRefine, false)
                 disable(btnReset, false)
-                btnCancelRefine.visibility = View.GONE
-
-                // 期间用户重选/拖动/保存过：丢弃这次结果，不要把界面改回去
-                if (generation != pickGeneration) return@runOnUiThread
-
-                val r = result
-                if (r == null) {
-                    setStep("!", "自动微调失败：${error ?: "未知原因"}；可保留两点直接保存")
-                    return@runOnUiThread
-                }
-                // 先取到局部变量：r.reason 是跨模块的 public 属性，
-                // Kotlin 不允许对它做智能转换（编译器会报 Smart cast impossible）。
-                val reason = r.reason
-                if (reason == null) {
-                    view.applyCalibration(r.calibration)
-                    setStep("✓", "网格已对齐，点「保存定标」")
-                } else if (reason.startsWith("已取消")) {
-                    setStep("③", "已取消自动微调；当前网格不变，可直接保存")
-                } else {
-                    // 精修未达标时**绝对不能**改网格：它会收敛到「整体错一行」
-                    // 的候选（棋子还在、但都标错行，红帅/黑将随之消失），
-                    // 应用后就会表现成「红方死局」。
-                    setStep("!", "微调未达标（$reason），保留你点的两点")
+                val result = refined
+                when {
+                    result != null -> {
+                        view.applyCalibration(result)
+                        renderSaveState(true)
+                        setStep("✓", "网格已对齐，点「保存定标」")
+                    }
+                    error != null -> setStep("!", "自动微调失败：$error；可保留两点直接保存")
+                    else -> setStep("!", "检测框不足，无法自动对齐；保留你点的两点")
                 }
             }
         }.start()
@@ -327,16 +332,14 @@ class SetupActivity : Activity() {
     private fun save() {
         val cal = view.calibration
         if (cal == null) {
-            status.text = "请先点棋盘左上角与右下角两个交叉点"
+            setStep("!", "请先点棋盘左上角与右下角两个交叉点")
             return
         }
-        // 保存即定稿：作废还在跑的自动微调
-        pickGeneration++
-        ui.removeCallbacks(tick)
         // 定标要绑定到当前选中的游戏：两套棋盘位置不同，各自记一份，
         // 切游戏就不用重新标了。
         val source = SettingsStore.load(this).gameSource
         CalibrationStore(this).save(cal.withGame(source))
+        Toast.makeText(this, "定标已保存（${source.label}）", Toast.LENGTH_SHORT).show()
         finish()
     }
 }

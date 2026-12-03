@@ -54,7 +54,14 @@ class PikafishAdapter(
             nodes = result.nodes,
             elapsedMs = result.elapsedMs,
             pv = pv,
-            error = if (move == null) "引擎未给出着法" else null,
+            // 「引擎没给」和「给了但解析不了」是两种完全不同的故障：
+            // 前者是引擎/局面问题，后者是 UCI 着法格式或解析器问题。
+            // 以前都压成一句「未给出着法」，等于把线索扔了。
+            error = when {
+                result.bestMove == null -> "引擎未返回着法（bestmove 为空）"
+                move == null -> "着法无法解析：${result.bestMove}"
+                else -> null
+            },
         )
     }
 

@@ -41,7 +41,7 @@ class ScreenCaptureService : Service() {
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "projection_data"
 
-        /** 默认缓存帧间隔；实时标注开启时会临时调到 100ms。 */
+        /** 默认缓存帧间隔；实时跟随开启时会临时调到 100ms。 */
         const val DEFAULT_FRAME_INTERVAL_MS = 200L
 
         @Volatile
@@ -86,7 +86,7 @@ class ScreenCaptureService : Service() {
     private var lastStoreMs = 0L
     private var frameCount = 0
 
-    /** 已缓存帧的序号，每存下一帧 +1。 */
+    /** 已缓存帧的序号，每存下一帧 +1。实时跟随靠它跳过重复帧。 */
     @Volatile
     var frameSerial = 0L
         private set
@@ -94,8 +94,8 @@ class ScreenCaptureService : Service() {
     /**
      * 缓存帧的最小间隔。
      *
-     * 默认 200ms，避免动画时每秒做几十次整屏转换；实时标注开启时会被
-     * 调到 100ms，让标注跟随更及时。
+     * 默认 200ms，避免动画时每秒做几十次整屏转换；实时跟随开启时会被调到
+     * 100ms，让标注跟随更及时（跟随轮询本身只做像素采样，几毫秒）。
      */
     @Volatile
     var frameIntervalMs = DEFAULT_FRAME_INTERVAL_MS
@@ -225,13 +225,13 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * 在最新一帧上直接执行 [block]，不做整屏拷贝，并返回该帧的序号。
+     * 在锁内**借用**最近一帧（不复制），供实时跟随做像素采样。
      *
-     * 实时标注每 0.8 秒就要看一次 90 格；每次 [captureFrame] 都复制一张
-     * 10MB 的 ARGB 图会带来明显的 GC 压力。这里在锁内直接借用缓存帧，
-     * 采样（几十毫秒内）期间不会被 onFrame 回收。
+     * 实时跟随每 100ms 就要扫一次 90 格；每次都 [captureFrame] 复制一张
+     * 8MB 的 ARGB 图会带来明显的 GC 压力。这里直接借用缓存帧，采样
+     * （几毫秒）期间不会被 onFrame 回收。
      *
-     * @return (帧序号, block 结果)；还没有任何帧时返回 null。
+     * @return (帧序号, block 结果)；还没有任何帧时返回 null
      */
     fun <T> withLatestFrame(block: (Bitmap) -> T): Pair<Long, T>? {
         synchronized(this) {
@@ -264,20 +264,52 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    /**
+     * ImageReader 的 RGBA_8888 帧 -> Bitmap。
+     *
+     * **不能用 `copyPixelsFromBuffer`**：它按 `Bitmap.Config.ARGB_8888` 的
+     * 原生内存布局解释输入，而那个布局在 Android（小端）上实际是 `B,G,R,A`；
+     * ImageReader 给的却是 `R,G,B,A`。两者直接对接会把**红蓝通道互换**。
+     *
+     * 后果非常严重且隐蔽：不报错，只是红棋子变成蓝色。实测同一张图
+     * 召回从 0.980 掉到 0.576（漏检 39 个），而且「帅/将/仕/士」这类
+     * 依赖字色的棋子几乎全被认错 —— 这正是界面里底排标成
+     * 「土/帅/相」的原因。
+     *
+     * 所以这里逐个像素显式取通道，按 `0xAARRGGBB` 组装成 int 再 setPixels，
+     * 与设备字节序无关。
+     */
     private fun imageToBitmap(image: android.media.Image): Bitmap? {
         return try {
             val plane = image.planes[0]
+            val buffer = plane.buffer
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * captureWidth
-            val rawWidth = captureWidth + rowPadding / pixelStride
-            val padded = Bitmap.createBitmap(
-                rawWidth, captureHeight, Bitmap.Config.ARGB_8888,
-            )
-            padded.copyPixelsFromBuffer(plane.buffer)
-            val cropped = Bitmap.createBitmap(padded, 0, 0, captureWidth, captureHeight)
-            if (cropped !== padded) padded.recycle()
-            cropped
+            val w = captureWidth
+            val h = captureHeight
+
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val row = IntArray(w)
+            val bytes = ByteArray(rowStride)
+
+            for (y in 0 until h) {
+                buffer.position(y * rowStride)
+                val toRead = minOf(rowStride, buffer.remaining())
+                buffer.get(bytes, 0, toRead)
+
+                var o = 0
+                for (x in 0 until w) {
+                    if (o + 3 >= bytes.size) break
+                    val r = bytes[o].toInt() and 0xFF
+                    val g = bytes[o + 1].toInt() and 0xFF
+                    val b = bytes[o + 2].toInt() and 0xFF
+                    val a = bytes[o + 3].toInt() and 0xFF
+                    row[x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                    o += pixelStride
+                }
+                out.setPixels(row, 0, w, 0, y, w, 1)
+            }
+            out
         } catch (t: Throwable) {
             lastError = "转换画面失败：${t.message}"
             null
@@ -324,9 +356,9 @@ class ScreenCaptureService : Service() {
             android.app.PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("天天象棋助手")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText("抓屏服务运行中")
-            .setSmallIcon(R.drawable.ic_notification)
+            .setSmallIcon(R.mipmap.ic_launcher)
             .setContentIntent(open)
             .setOngoing(true)
             .build()

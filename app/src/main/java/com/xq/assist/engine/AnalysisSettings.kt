@@ -23,23 +23,31 @@ data class AnalysisSettings(
     /** 是否在棋子右下角显示「棋名 + 置信度」。 */
     val showCellLabels: Boolean = true,
     /**
-     * 实时标注：不点「分」时也持续做轻量帧差，走子后把对应标注跟过去。
+     * 实时标注：画面一变就用 YOLO 重新比对整盘，走子后标注自动跟随。
      *
-     * 需要常驻抓屏（约 0.1 秒检查一次新帧），耗电更高，也更可能被游戏感知，
-     * 所以默认关闭。
+     * 需要常驻抓屏，耗电与发热都更高，游戏也更容易感知到持续录屏；
+     * 默认关，由用户显式打开。
      */
     val liveLabels: Boolean = false,
     /**
-     * 自动分析：实时跟踪到「轮到玩家走」时，直接用跟踪到的局面跑引擎，
-     * 不再整盘识别；局面出错时玩家点「分」退回识别兜底。
-     *
-     * 依赖 [liveLabels]（没有持续跟踪就没有可靠的局面）。
+     * 自动分析：实时标注判定出「轮到我方」时，直接用跟踪到的局面求一手，
+     * 不用再点「分」。依赖 [liveLabels]。
      */
-    val autoAnalyze: Boolean = true,
+    val autoAnalyze: Boolean = false,
     /** 当前识别的游戏；决定加载哪一套棋子模板。 */
     val gameSource: GameSource = GameSource.TIAN_TIAN,
     /** 使用哪个引擎做分析。 */
     val engineKind: EngineKind = EngineKind.PIKAFISH,
+    /**
+     * 「自动收起」认可的前台包名，按 [GameSource.key] 分别记录。
+     *
+     * 为什么不只用 GameSource.packageNames：渠道包太多（OPPO/Huawei/小米/
+     * TapTap… 各不相同），写死的清单一旦漏了某个变体，现象就是「切出去会
+     * 收起、切回游戏再也不显示」——因为切回来时前台包名不在清单里，被判成
+     * 「不在游戏」继续收起。所以清单之外再加一层**实测自动学习**：每次在
+     * 游戏里成功分析出棋盘后，把当时的前台包名记下来，两条路互为兜底。
+     */
+    val learnedGamePackages: Map<String, String> = emptyMap(),
 ) {
     fun effectiveThreads(): Int =
         if (threads > 0) threads.coerceIn(1, 8)

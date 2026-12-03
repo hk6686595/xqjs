@@ -65,7 +65,9 @@ class CalibrationStore(context: Context) {
     fun save(calibration: Calibration) {
         val kept = ArrayList<Calibration>()
         kept.add(calibration)
-        for (other in loadAll()) {
+        // merged() 已按新容差去掉历史上的近似重复项，所以这次保存会
+        // 顺手把「同一页面反复微调」留下的多份一起收拾掉。
+        for (other in merged()) {
             if (Calibration.sameAs(other, calibration) &&
                 other.gameKey == calibration.gameKey
             ) {
@@ -75,8 +77,37 @@ class CalibrationStore(context: Context) {
             // 每个游戏最多留 6 份（对局页/关卡页/残局页等），避免无限增长。
             if (kept.size >= MAX_PER_GAME * GameSource.entries.size) break
         }
+        write(kept)
+    }
+
+    /**
+     * 合并历史遗留的近似重复定标（同游戏、同分辨率、差异小于容差）。
+     *
+     * 以前容差只有 0.4%（1080 宽下约 4px），用户在同一页面上微调几次就会
+     * 留下好几份差十几像素的定标；分析时逐份择优会在它们之间来回跳，
+     * 标注网格跟着抖。这里按 1.2% 合并，保留每组里**最新**的那份
+     * （[loadAll] 的顺序是新的在前）。
+     */
+    fun compact() {
+        val all = loadAll()
+        if (all.size < 2) return
+        val kept = merged()
+        if (kept.size != all.size) write(kept)
+    }
+
+    /** 按 [Calibration.sameAs] 的容差去重后的列表，新的在前。 */
+    private fun merged(): List<Calibration> {
+        val kept = ArrayList<Calibration>()
+        for (cal in loadAll()) {
+            val dup = kept.any { it.gameKey == cal.gameKey && Calibration.sameAs(it, cal) }
+            if (!dup) kept.add(cal)
+        }
+        return kept
+    }
+
+    private fun write(list: List<Calibration>) {
         val arr = JSONArray()
-        for (c in kept) arr.put(c.toJson())
+        for (c in list) arr.put(c.toJson())
         prefs.edit().putString(KEY, arr.toString()).apply()
     }
 
@@ -86,10 +117,7 @@ class CalibrationStore(context: Context) {
             prefs.edit().remove(KEY).apply()
             return
         }
-        val remain = loadAll().filter { it.gameKey != source.key }
-        val arr = JSONArray()
-        for (c in remain) arr.put(c.toJson())
-        prefs.edit().putString(KEY, arr.toString()).apply()
+        write(loadAll().filter { it.gameKey != source.key })
     }
 
     private companion object {

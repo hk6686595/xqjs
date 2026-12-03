@@ -97,25 +97,13 @@ object EleeyeRunner {
         return initialized
     }
 
-    /**
-     * 释放置换表与全局状态。
-     *
-     * **必须排队到 [executor] 上执行**：原生侧的 `Search / ProbeHash / DelHash`
-     * 操作的是同一份全局置换表，正是这个单线程保证它们不重叠。早期实现
-     * 在这里直接调 `nativeRelease()`，等于从调用方线程去 `delete[]` 一张
-     * 搜索线程可能正在读的表——是真正的 use-after-free。
-     *
-     * 用 `execute` 而不是 `submit().get()`：调用方（关闭悬浮层 / 退出应用）
-     * 可能就在 UI 线程上，不该为了等一次释放而阻塞。
-     */
+    /** 释放置换表与全局状态。 */
     fun release() {
-        if (!EleeyeNative.isAvailable) return
-        runCatching {
-            executor.execute {
-                if (!initialized) return@execute
-                runCatching { EleeyeNative.nativeRelease() }
-                initialized = false
-            }
-        }
+        if (!initialized || !EleeyeNative.isAvailable) return
+        runCatching { EleeyeNative.nativeRelease() }
+        initialized = false
     }
+
+    /** 侧别 -> 是否红方（供调用方判断是否需要翻转，本项目坐标一致，无需翻转）。 */
+    fun isRed(side: Int): Boolean = side == Pieces.RED
 }

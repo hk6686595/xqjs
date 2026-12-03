@@ -24,6 +24,13 @@ data class CellGuess(
      * 差别很大，用单一全局阈值会翻错阵营。
      */
     var warm: Float = 0f,
+    /**
+     * 规则层纠正前的原始类别（[Pieces.EMPTY] 表示没被改过）。
+     *
+     * 界面上把被纠正的格子标成「新←原」，用户就知道**哪一格识别出错了**。
+     * 只报「已按规则纠正 2 处」而不给位置，等于让用户去猜。
+     */
+    var originalPiece: Int = Pieces.EMPTY,
 ) {
     val code: String get() = Pieces.code(piece) ?: ".."
 }
@@ -50,6 +57,16 @@ class Recognition(
     val reuseCells: Map<Int, CellGuess> = emptyMap(),
     /** 增量识别用：每格 8×8 灰度指纹，key 与 [reuseCells] 一致。 */
     val cellSignatures: Map<Int, FloatArray> = emptyMap(),
+    /**
+     * 归格时拟合出的定标修正。
+     *
+     * 绘制层必须用同一套变换，否则「识别用的格子」与「画出来的位置」不一致 ——
+     * 表现就是圆圈/箭头整体偏离棋子（实测约 9px）。默认单位变换，老调用方不受影响。
+     *
+     * 注意：放在最后是为了让 [Recognizer] 的位置参数（reuseCells / cellSignatures）
+     * 保持在原来的第 8、9 位，无需改动识别核心的构造调用。
+     */
+    val gridFit: YoloDetector.GridFit = YoloDetector.GridFit(),
 ) {
     val isTrusted: Boolean get() = issues.isEmpty()
 

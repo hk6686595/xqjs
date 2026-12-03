@@ -23,6 +23,9 @@ object NnueAssets {
         "https://gh-proxy.com/https://github.com/official-pikafish/Networks/releases/download/master-net/pikafish.nnue",
     )
 
+    fun engineBinary(context: Context): File =
+        File(context.applicationInfo.nativeLibraryDir, "libpikafish.so")
+
     fun nnueFile(context: Context): File {
         val dir = context.getExternalFilesDir(null) ?: context.filesDir
         return File(dir, NNUE_NAME)

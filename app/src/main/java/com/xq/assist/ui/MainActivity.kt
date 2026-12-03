@@ -20,7 +20,6 @@ import android.widget.TextView
 import android.widget.Toast
 import com.xq.assist.capture.CalibrationStore
 import com.xq.assist.capture.GameSource
-import com.xq.assist.capture.TemplateSet
 import com.xq.assist.core.Board
 import com.xq.assist.core.Notation
 import com.xq.assist.core.Pieces
@@ -130,7 +129,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        titleRow.addView(Design.title(this, "天天象棋助手", 21f).apply {
+        titleRow.addView(Design.title(this, getString(com.xq.assist.R.string.app_name), 21f).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         statusChip = TextView(this).apply {
@@ -285,7 +284,7 @@ class MainActivity : Activity() {
         nnueValue = nnueRow.valueView
         card.addView(nnueRow)
 
-        card.addView(Design.row(this, "识别自测", subtitle = "8 张实机截图逐格对拍",
+        card.addView(Design.row(this, "识别自测", subtitle = "模型对实机截图跑一遍检测",
             onClick = {
                 startActivity(Intent(this@MainActivity, RegressionActivity::class.java))
             }))
@@ -304,7 +303,7 @@ class MainActivity : Activity() {
             onClick = {
                 startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
             }))
-        footer.addView(Design.subtitle(this, "v0.5.1 · 画面仅在本机识别，不上传").apply {
+        footer.addView(Design.subtitle(this, "v0.6.0 · 画面仅在本机识别，不上传").apply {
             setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 10f), 0, 0)
             setTextColor(Palette.INK_FAINT)
         })
@@ -348,7 +347,12 @@ class MainActivity : Activity() {
         ) { checked -> if (!syncingSwitch) setOverlayEnabled(checked) }
         syncingSwitch = false
 
-        val calibrations = CalibrationStore(this).loadForGame(settings.gameSource)
+        val calStore = CalibrationStore(this)
+        // 顺手合并历史遗留的近似重复定标：以前容差只有 0.4%，在同一页面上
+        // 反复微调会留下好几份差十几像素的定标，分析时逐份择优会在它们之间
+        // 来回跳，标注网格跟着抖。这里只在真的合并了才写盘。
+        calStore.compact()
+        val calibrations = calStore.loadForGame(settings.gameSource)
         calibrationValue.text = if (calibrations.isEmpty()) "未定标" else "${calibrations.size} 份"
 
         autoHideValue.text = if (ForegroundWatch.hasUsageAccess(this)) "已授权" else "去授权"
@@ -356,22 +360,23 @@ class MainActivity : Activity() {
             if (ForegroundWatch.hasUsageAccess(this)) Palette.INK_SOFT else Palette.WARN,
         )
 
-        // 识别目标：缺模板/缺定标直接写在分段控件下方，切过去就知道还差什么。
+        // 识别目标：缺模型/缺定标直接写在分段控件下方，切过去就知道还差什么。
         gameSegment.submit(
             GameSource.entries.map { it.label },
             GameSource.entries.indexOf(settings.gameSource),
         ) { index ->
             updateSettings { it.copy(gameSource = GameSource.entries[index]) }
         }
-        val hasTemplates = TemplateSet.available(assets, settings.gameSource)
+        val hasModel = modelAvailable(settings.gameSource)
         val hasCalibration = calibrations.isNotEmpty()
         gameNote.text = when {
-            !hasTemplates -> "缺少该游戏的棋子模板，无法识别；请补 assets/templates"
+            !hasModel -> "缺少该游戏的识别模板，无法识别；" +
+                "请补 assets/${settings.gameSource.templateDir}"
             !hasCalibration -> "还没有这个游戏的定标，识别前需要先「校准棋盘」"
-            else -> "模板与定标都已就绪"
+            else -> "识别模板与定标都已就绪"
         }
         gameNote.setTextColor(
-            if (hasTemplates && hasCalibration) Palette.INK_FAINT else Palette.WARN,
+            if (hasModel && hasCalibration) Palette.INK_FAINT else Palette.WARN,
         )
 
         engineSegment.submit(
@@ -392,6 +397,16 @@ class MainActivity : Activity() {
         nnueValue.setTextColor(
             if (NnueAssets.isReady(this)) Palette.INK_SOFT else Palette.WARN,
         )
+    }
+
+    /** 该游戏的识别模板是否随包提供（只看 assets，不触发加载）。 */
+    private fun modelAvailable(source: GameSource): Boolean {
+        val names = try {
+            assets.list(source.templateDir)?.toSet() ?: return false
+        } catch (t: Throwable) {
+            return false
+        }
+        return names.any { it.endsWith(".png", ignoreCase = true) }
     }
 
     private fun updateSettings(transform: (AnalysisSettings) -> AnalysisSettings) {

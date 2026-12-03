@@ -385,3 +385,23 @@ python tools\npz_to_bin.py
   检测悬浮窗。本项目只做显示，不自动走子。
 - **分发**：这类应用不适合上架 Google Play，建议侧载。
 - 引擎为 GPL-3.0，随包保留 `Copying.txt` / `NNUE-License.md` 并公开源码。
+
+## 非算法层已对齐 Yolo 端 v0.7.35
+
+除识别算法外，本项目的界面与流程已整体同步到同目录下的 `安卓Yolo端`：
+
+- **同步内容**：`core/`（规则内核，含三个修复通道）、`engine/`（皮卡鱼/佳佳/象眼）、
+  `service/`（抓屏）、`overlay/`（悬浮层与提示画布）、`ui/`（主界面/定标/设置/自测）、
+  `AndroidManifest.xml`。
+- **保留不变**：识别核心 `Recognizer` / `TemplateSet` / `PieceNet` / `GlyphOcr` /
+  `CalibrationRefiner`，仍是「模板 NCC + 笔画 OCR + MLP 概率融合」。
+- **适配壳**：`capture/YoloDetector.kt` 与 `capture/YoloRecognizer.kt` 保留 Yolo 端
+  的同名 API，内部改为驱动模板识别器。这样悬浮层等上层代码无需改动。
+  - 模板识别按定标取样，网格偏了会认不准；因此 `YoloDetector.recognize()` 在结果
+    明显不可信（有子格 < 8 或对齐均值 < 0.55）时自动做一次对齐搜索。
+  - `GridFit` 恒为单位变换（模板方案没有「框心系统性偏移」），绘制层直接用定标换算。
+- **与 Yolo 端的已知差异**：
+  1. 自测页判定门槛是「识别到的棋子数 ≥ 24」，不是原生检测框数。
+  2. 「规则纠正」的逐格橙色标记（`CellGuess.originalPiece`）暂不填，因为模板
+     识别器的修复在内部完成、未回传原始类别。
+  3. `applicationId` 仍为 `com.xq.assist`、版本 `0.5.1`，可与 Yolo 端并存安装。

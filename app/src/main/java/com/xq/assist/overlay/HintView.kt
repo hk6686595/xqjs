@@ -12,6 +12,7 @@ import android.view.MotionEvent
 import android.view.View
 import com.xq.assist.capture.Calibration
 import com.xq.assist.capture.CellGuess
+import com.xq.assist.capture.YoloDetector
 import com.xq.assist.core.Board
 import com.xq.assist.core.Move
 import com.xq.assist.core.Pieces
@@ -56,46 +57,9 @@ class HintView(context: Context) : View(context) {
     var onTranslate: ((Float, Float) -> Unit)? = null
     var onScale: ((Float) -> Unit)? = null
 
-    /**
-     * 标注/箭头/信息卡内容变化时回调。
-     *
-     * 实时标注在悬浮层可见时抓帧；我们自己改画面（换标注、清箭头）必须先
-     * 作废它的基准帧，否则下一帧会把「我们画的字消失了」误当成棋子走掉。
-     */
-    var onContentChanged: (() -> Unit)? = null
-
     private var lastX = 0f
     private var lastY = 0f
     private var lastSpan = 0f
-
-    /** 复用的数组，避免每次 onDraw 分配；getLocationOnScreen 需要它。 */
-    private val screenOrigin = IntArray(2)
-
-    /**
-     * 定标坐标所在的参考分辨率。
-     *
-     * **必须用截图分辨率，而不是 View 的宽高**：定标是相对 MediaProjection
-     * 抓到的整屏图片标定的。悬浮窗若因状态栏/导航栏、厂商 ROM 限制而没有
-     * 铺满整屏，用 View 宽高去乘归一化坐标会把整张网格压扁，越靠下越偏。
-     * 老版本定标没有记录分辨率时，才退回 View 自身尺寸。
-     */
-    private fun referenceSize(cal: Calibration): Pair<Int, Int> {
-        val w = if (cal.imageWidth > 0) cal.imageWidth else width
-        val h = if (cal.imageHeight > 0) cal.imageHeight else height
-        return w to h
-    }
-
-    /** 识别用的格坐标 -> 屏幕上应该画的位置（处理黑白视角翻转）。 */
-    private fun gridPoint(x: Int, y: Int): PointF? {
-        val cal = calibration ?: return null
-        val gx = if (flipped) Board.COLS - 1 - x else x
-        val gy = if (flipped) Board.ROWS - 1 - y else y
-        val (refW, refH) = referenceSize(cal)
-        val (px, py) = cal.point(gx, gy, refW, refH)
-        // cal.point 给出的是整屏像素坐标；View 坐标要扣掉窗口自己在屏幕上的原点。
-        getLocationOnScreen(screenOrigin)
-        return PointF(px - screenOrigin[0], py - screenOrigin[1])
-    }
 
     private val gridLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Palette.GRID_ON_IMAGE
@@ -192,6 +156,14 @@ class HintView(context: Context) : View(context) {
         infoLines: List<String> = emptyList(),
         sideText: String = "",
         cells: List<CellGuess>? = null,
+        /**
+         * 本次识别拟合出的定标修正；传 null 表示「沿用上一次」。
+         *
+         * 一次分析里 update() 会被调用很多次（识别中、思考中、出招…），
+         * 只有识别成功那几次拿得到 fit。若每次都重置成单位变换，后面那些
+         * 调用又会把圆圈画偏回去 —— 所以缺省是保持，不是清空。
+         */
+        fit: YoloDetector.GridFit? = null,
     ) {
         this.calibration = calibration
         this.flipped = flipped
@@ -201,17 +173,20 @@ class HintView(context: Context) : View(context) {
         this.notice = notice
         this.infoLines = infoLines
         this.sideText = sideText
+        // 定标修正只在识别成功时才有新值，其余调用沿用上一次
+        if (fit != null) this.gridFit = fit
         // 传 null 表示「保留现有标注」，传空列表表示「清空」。
         // 之前依赖 update()/setCells() 两次独立调用，一旦某个分支只调了
         // update()，标注就会停在旧值或空值上。
         if (cells != null) this.cellGuesses = cells.toList()
+        overlayDirty = this.bestMove != null ||
+            this.infoLines.isNotEmpty() || this.scoreText.isNotEmpty()
         android.util.Log.i(
             "XqHint",
             "update notice=$notice view=${width}x${height} " +
                 "calImg=${calibration?.imageWidth}x${calibration?.imageHeight} " +
                 "cells=${cellGuesses.size} showLabels=$showCellLabels",
         )
-        onContentChanged?.invoke()
         invalidate()
     }
 
@@ -219,40 +194,48 @@ class HintView(context: Context) : View(context) {
     fun setInfo(lines: List<String>, sideText: String = "") {
         this.infoLines = lines
         this.sideText = sideText
-        onContentChanged?.invoke()
+        overlayDirty = lines.isNotEmpty() || this.bestMove != null
         invalidate()
     }
 
     /** 更新棋子右下角的「棋名 + 置信度」标注。 */
     fun setCells(cells: List<CellGuess>) {
         this.cellGuesses = cells.toList()
-        onContentChanged?.invoke()
         invalidate()
     }
 
     /**
-     * 实时标注：只把标注挪到新位置，清掉已经过期的箭头/评分。
+     * 实时跟随：只把标注挪到新局面，**箭头与信息卡保持不动**。
      *
-     * 走子之后，上一轮的推荐着法和评分都不再成立，必须一起清掉，否则用户
-     * 会以为箭头仍然是当前局面的建议。
+     * 走子之后上一手的箭头已经失效，但清掉它要走完整条 update 流程；
+     * 实时跟随每帧都在调，不能每帧都重置一遍画布状态。
      */
-    fun showLiveLabels(
-        calibration: Calibration?,
-        flipped: Boolean,
-        cells: List<CellGuess>,
-    ) {
-        this.calibration = calibration
-        this.flipped = flipped
+    fun showLiveCells(cells: List<CellGuess>) {
         this.cellGuesses = cells.toList()
-        this.bestMove = null
-        this.pvMoves = emptyList()
-        this.scoreText = ""
-        this.infoLines = emptyList()
-        this.sideText = ""
-        this.notice = null
-        // 不触发 onContentChanged：标注区域本来就被实时指纹排除在外，
-        // 「只是标注挪位置」不需要作废基准。清掉箭头/信息卡这件事由
-        // OverlayService 在 liveStep 里显式处理。
+        invalidate()
+    }
+
+    /**
+     * 画面上是否有箭头/信息卡这类会污染抓帧的内容。
+     *
+     * 用一个 volatile 标记而不是直接读 [bestMove]/[infoLines]：实时跟随在
+     * 后台线程判断它、主线程写它，直接读普通字段没有可见性保证，可能
+     * 一直读到旧值。
+     */
+    @Volatile
+    private var overlayDirty = false
+
+    val hasOverlayContent: Boolean get() = overlayDirty
+
+    /** 只收掉箭头与信息卡，保留逐格标注。 */
+    fun clearArrows() {
+        bestMove = null
+        pvMoves = emptyList()
+        scoreText = ""
+        notice = null
+        infoLines = emptyList()
+        sideText = ""
+        overlayDirty = false
         invalidate()
     }
 
@@ -265,8 +248,45 @@ class HintView(context: Context) : View(context) {
         infoLines = emptyList()
         sideText = ""
         cellGuesses = emptyList()
-        onContentChanged?.invoke()
         invalidate()
+    }
+
+    /** 识别时的定标修正（由 YoloDetector 拟合，见 GridFit 的说明）。 */
+    var gridFit: YoloDetector.GridFit = YoloDetector.GridFit()
+
+    /** 复用的数组，避免每次 onDraw 分配；getLocationOnScreen 需要它。 */
+    private val screenOrigin = IntArray(2)
+
+    /**
+     * 定标坐标所在的参考分辨率。
+     *
+     * **必须用截图分辨率，而不是 View 的宽高**：定标是相对 MediaProjection
+     * 抓到的整屏图片标定的。悬浮窗若因状态栏/导航栏、厂商 ROM 限制而没有
+     * 铺满整屏，用 View 宽高去乘归一化坐标会把整张网格压扁，越靠下越偏。
+     * 老版本定标没有记录分辨率时，才退回 View 自身尺寸。
+     */
+    private fun referenceSize(cal: Calibration): Pair<Int, Int> {
+        val w = if (cal.imageWidth > 0) cal.imageWidth else width
+        val h = if (cal.imageHeight > 0) cal.imageHeight else height
+        return w to h
+    }
+
+    /** 识别用的格坐标 -> 屏幕上应该画的位置（处理黑白视角翻转 + 定标修正）。 */
+    private fun gridPoint(x: Int, y: Int): PointF? {
+        val cal = calibration ?: return null
+        val gx = if (flipped) Board.COLS - 1 - x else x
+        val gy = if (flipped) Board.ROWS - 1 - y else y
+        // 检测器归格时用的是 grid ≈ k*raw + t；要让画的位置与识别一致，
+        // 必须做逆变换 raw ≈ (gx - t) / k，再乘回原始定标。
+        // 不做这一步，圆圈会整体偏 —— 实测用户截图上偏了约 9px。
+        val fit = gridFit
+        val rawX = if (fit.kx != 0f) (gx - fit.tx) / fit.kx else gx.toFloat()
+        val rawY = if (fit.ky != 0f) (gy - fit.ty) / fit.ky else gy.toFloat()
+        val (refW, refH) = referenceSize(cal)
+        val (px, py) = cal.point(rawX, rawY, refW, refH)
+        // cal.point 给出的是整屏像素坐标；View 坐标要扣掉窗口自己在屏幕上的原点。
+        getLocationOnScreen(screenOrigin)
+        return PointF(px - screenOrigin[0], py - screenOrigin[1])
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -278,8 +298,7 @@ class HintView(context: Context) : View(context) {
         }
 
         val cell = calibration?.let { cal ->
-            val (refW, refH) = referenceSize(cal)
-            val (cw, ch) = cal.cellSize(refW, refH)
+            val (cw, ch) = cal.cellSize(width, height)
             min(cw, ch)
         } ?: (width / 10f)
 
@@ -298,11 +317,17 @@ class HintView(context: Context) : View(context) {
                 }
 
                 arrowPaint.strokeWidth = cell * 0.075f
+                // 圈只负责「套住」棋子，不要留出一圈明显的环。
+                // 实测棋子直径约 1.10 格宽（圆盘几乎贴着格子边）。原来半径
+                // 0.62 时圈比棋子大 13%，再叠上 0.05 的描边外扩到 1.29 格，
+                // 视觉上像是给棋子加了个粗框，还会擦到相邻格的边。
+                // 收到 0.56（直径 1.12）：描边一半压在棋子边缘上，紧贴又不
+                // 越格；光晕只比环大一点点，保持原来的柔和感。
                 canvas.drawCircle(start.x, start.y, cell * 0.60f, glowPaint)
                 canvas.drawCircle(end.x, end.y, cell * 0.60f, glowPaint)
-                ringPaint.strokeWidth = cell * 0.05f
-                canvas.drawCircle(start.x, start.y, cell * 0.55f, ringPaint)
-                canvas.drawCircle(end.x, end.y, cell * 0.55f, ringPaint)
+                ringPaint.strokeWidth = cell * 0.045f
+                canvas.drawCircle(start.x, start.y, cell * 0.56f, ringPaint)
+                canvas.drawCircle(end.x, end.y, cell * 0.56f, ringPaint)
                 drawArrow(canvas, start, end, arrowPaint, cell * 0.05f, headPaint)
 
                 drawStepBadge(canvas, end, cell, "1")
@@ -344,7 +369,14 @@ class HintView(context: Context) : View(context) {
         for (guess in cellGuesses) {
             val piece = guess.piece
             if (piece == Pieces.EMPTY) continue
-            val name = Pieces.pieceName(piece)
+            // 被规则层改过类别的格子标成「马←车」：用户要能一眼看出哪一格
+            // 是模型认错、规则救回来的，而不是只看到一句「已纠正 2 处」。
+            val correctedFrom = guess.originalPiece
+            val name = if (correctedFrom != Pieces.EMPTY) {
+                "${Pieces.pieceName(piece)}←${Pieces.pieceName(correctedFrom)}"
+            } else {
+                Pieces.pieceName(piece)
+            }
             if (name.isEmpty()) continue
             val point = gridPoint(guess.x, guess.y) ?: continue
 
@@ -370,6 +402,9 @@ class HintView(context: Context) : View(context) {
             canvas.drawRoundRect(labelRect, radius, radius, labelBgPaint)
 
             labelBorderPaint.color = when {
+                // 被规则纠正过的格子优先用橙色：它是「这一格模型认错了」的信号，
+                // 比置信度高低更值得注意。
+                correctedFrom != Pieces.EMPTY -> borderLow
                 confidence < 0.55f -> borderLow
                 Pieces.sideOf(piece) == Pieces.RED -> borderRed
                 else -> borderBlack
@@ -395,12 +430,10 @@ class HintView(context: Context) : View(context) {
 
     private fun drawGridEditor(canvas: Canvas) {
         val cal = calibration ?: return
-        val (refW, refH) = referenceSize(cal)
-        getLocationOnScreen(screenOrigin)
 
         fun p(gx: Int, gy: Int): PointF {
-            val (x, y) = cal.point(gx, gy, refW, refH)
-            return PointF(x - screenOrigin[0], y - screenOrigin[1])
+            val (x, y) = cal.point(gx, gy, width, height)
+            return PointF(x, y)
         }
 
         for (x in 0..8) {
@@ -532,8 +565,13 @@ class HintView(context: Context) : View(context) {
 
     private fun drawStepBadge(canvas: Canvas, center: PointF, cell: Float, text: String) {
         val r = cell * 0.13f
-        val bx = center.x + cell * 0.30f
-        val by = center.y - cell * 0.30f
+        // 徽标放在圈的**外侧**右上角。
+        // 原来偏移量是 0.30 格，而圈半径 0.55 格 —— 徽标整个压在圈上，
+        // 把右半边遮掉，看起来就像「圈偏到了左边」。
+        // 0.64 是跟 0.56 半径配套的：对角距离 0.905 格，减去自身半径 0.13
+        // 得内缘 0.775，刚好落在环外一点点，不遮圈也不飘得太远。
+        val bx = center.x + cell * 0.64f
+        val by = center.y - cell * 0.64f
         canvas.drawCircle(bx, by, r, badgePaint)
         val paint = Paint(textPaint).apply {
             textSize = r * 1.1f

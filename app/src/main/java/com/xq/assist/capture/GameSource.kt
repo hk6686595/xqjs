@@ -35,23 +35,11 @@ enum class GameSource(
     /**
      * 判空门槛：取样框内「暗像素占比」低于此值即认为该交叉点没有棋子。
      *
-     * 实测两套棋盘的底色差别很大，必须分开标定：
-     * - 天天象棋：木色浅底，空格暗占比约 0.00–0.03，取 0.08 很稳；
-     * - JJ 象棋：青灰石纹底更暗，空格暗占比 0.02–0.16（中位 0.05），
-     *   而棋子最小 0.26。沿用 0.08 会把大片空格当成棋子（实测满盘
-     *   读出 50 个棋子），这里取 0.17。
+     * 实时跟随的「占位对比」全靠它：空格 0.00–0.03、棋子 ≥0.2，
+     * 阈值取 0.08 有充足余量，不会被棋盘纹理误触发。
      */
     val emptyDarkRatioMax: Float,
-    /**
-     * 取样半径（相对格宽）。
-     *
-     * **必须和切模板时的取值一致**：NCC 对尺度极其敏感，实测同一颗棋子在
-     * r=0.34/0.38 时模板相似度 0.70–0.76，换到 0.30/0.42 立刻掉到 0.33–0.41，
-     * 于是正常的棋子被判成低置信、再被结构性修正丢掉。
-     *
-     * 天天象棋的模板一直是按 0.34 切的，所以那边保持 0.34；
-     * JJ 的模板按 0.36 切，这里就必须也用 0.36。
-     */
+    /** 取样半径（相对格宽），与整盘识别保持一致。 */
     val sampleRadius: Float,
     /**
      * 是否启用兵种分类 MLP。
@@ -59,24 +47,9 @@ enum class GameSource(
      * 现有模型是**用天天象棋截图训练**的，对 JJ 的繁体字形（俥/傌/砲/帥/將）
      * 不适应：实测会把「兵」拉成「车」「相」，反而拖低准确率。JJ 这边先用
      * 纯模板 NCC + 笔画 OCR，实测满盘 32 子可以全对。
-     *
-     * 将来用 JJ 的截图重训模型后，把这里改成 true 即可。
      */
     val usePieceNet: Boolean,
-    /**
-     * 判空时是否额外要求「木质圆盘」面积达标。
-     *
-     * JJ 棋盘的楚河汉界、「JJ象棋」水印、坐标数字在取样框里有足够的暗像素，
-     * 单靠暗占比会被判成「有子」，再被模板读成车/马/炮（置信度只有 20% 的
-     * 兜底值）。这些幽灵子会占用该兵种的配额，把真实棋子挤成「多余的马/
-     * 车已丢弃」，进而让整盘被判定为「识别不可靠」而拒绝出招——实测
-     * 5.jpg / 7.jpg / 3.jpg 都是这个原因。
-     *
-     * 实测木盘面积占比：真实棋子 n=216 最小 0.504、中位 0.653；
-     * JJ 空格与棋盘文字 95% 分位 0.000、max 0.576（一个离群）。取 0.35。
-     *
-     * 天天象棋必须关闭：它的空格是浅木色底，实测木盘占比高达 1.00。
-     */
+    /** 判空时是否额外要求「木质圆盘」面积达标（JJ 用来挡棋盘文字）。 */
     val requireWarmDisk: Boolean,
     /** 启用 [requireWarmDisk] 时，木盘面积占比低于此值即判为空格。 */
     val minDiskRatio: Float,
@@ -143,14 +116,45 @@ enum class GameSource(
         return packageNames.any { base == it || base.startsWith("$it.") }
     }
 
-    /** 按本来源的参数识别整盘。
+    /**
+     * 按本来源的取样半径做轻量帧探测（实时跟随用，不做兵种分类）。
+     *
+     * 与整盘识别无关：这条路径不加载模型，100ms 一轮也只有几毫秒。
+     */
+    fun probeFrame(
+        bitmap: Bitmap,
+        calibration: Calibration,
+    ): PixelProbe.FrameProbe = PixelProbe.probeFrame(bitmap, calibration, sampleRadius)
+
+    /**
+     * 某个探测格是否算「有棋子」。与整盘识别的判空规则一致。
+     *
+     * 用 [PixelProbe.CellProbe.pieceDarkRatio]（已排除右下角标注象限），
+     * 否则悬浮层的「棋名 + 置信度」会把刚走掉的格子撑成「有子」。
+     */
+    fun probeOccupied(cell: PixelProbe.CellProbe?): Boolean {
+        if (cell == null) return false
+        // pieceDarkRatio 排除了右下角标注象限，整体暗占比约比整格低 1/4。
+        // 天天象棋仍用原门槛（空格 ≤0.03，余量充足）；JJ 有木盘判据兜底，
+        // 可以下调门槛，避免棋子擦边被判成空格。
+        val darkThreshold = if (requireWarmDisk) {
+            emptyDarkRatioMax * 0.6f
+        } else {
+            emptyDarkRatioMax
+        }
+        if (cell.pieceDarkRatio < darkThreshold) return false
+        return !requireWarmDisk || cell.diskRatio >= minDiskRatio
+    }
+
+    /**
+     * 按本来源的参数识别整盘。
      *
      * 所有识别入口都必须走这里：判空门槛、取样半径、是否用 MLP、木盘判据
      * 是四个强耦合的参数，散在各处调用很容易漏传，漏一个就会让精修选出的
      * 网格与实际识别对不上。
      */
     fun recognize(
-        bitmap: android.graphics.Bitmap,
+        bitmap: Bitmap,
         calibration: Calibration,
         templates: TemplateSet,
         playerSide: Int = Recognizer.SIDE_AUTO,
@@ -168,30 +172,9 @@ enum class GameSource(
         prior = prior,
     )
 
-    /** 按本来源的取样半径做轻量帧探测（实时标注用，不做兵种分类）。 */
-    fun probeFrame(
-        bitmap: android.graphics.Bitmap,
-        calibration: Calibration,
-    ): Recognizer.FrameProbe = Recognizer.probeFrame(bitmap, calibration, sampleRadius)
-
-    /** 某个探测格是否算「有棋子」。与识别主路径的判空规则一致。 */
-    fun probeOccupied(cell: Recognizer.CellProbe?): Boolean {
-        if (cell == null) return false
-        // pieceDarkRatio 排除了右下角标注象限，整体暗占比约比整格低 1/4。
-        // 天天象棋仍用原门槛（空格 ≤0.03，余量充足，避免把楚河汉界/坐标数字
-        // 误判成有子）；JJ 有木盘判据兜底，可以下调门槛，避免棋子擦边被判成空格。
-        val darkThreshold = if (requireWarmDisk) {
-            emptyDarkRatioMax * 0.6f
-        } else {
-            emptyDarkRatioMax
-        }
-        if (cell.pieceDarkRatio < darkThreshold) return false
-        return !requireWarmDisk || cell.diskRatio >= minDiskRatio
-    }
-
     /** 按本来源的规则判断某个交叉点是否为空。 */
     fun isCellEmpty(
-        bitmap: android.graphics.Bitmap,
+        bitmap: Bitmap,
         cx: Float,
         cy: Float,
         radius: Float,
