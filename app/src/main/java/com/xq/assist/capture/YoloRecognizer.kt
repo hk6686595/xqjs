@@ -33,12 +33,14 @@ object YoloRecognizer {
         playerSide: Int = AnalysisSide.AUTO,
         forcedSide: Int = AnalysisSide.AUTO,
         checkScene: Boolean = true,
+        prior: Recognition? = null,
     ): Recognition = detector.recognize(
         bitmap,
         calibration,
         playerSide = normaliseSide(playerSide),
         forcedSide = normaliseSide(forcedSide),
         checkScene = checkScene,
+        prior = prior,
     )
 
     /** 把 Yolo 端的 SIDE_AUTO（-1）统一到 Recognizer 的哨兵。 */

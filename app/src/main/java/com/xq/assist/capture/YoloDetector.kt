@@ -33,10 +33,20 @@ class YoloDetector private constructor(
 
         /** 精修兜底阈值：有子格少于此数或对齐均值低于此值，就认为网格偏了。 */
         private const val TRUST_MIN_PIECES = 8
-        private const val TRUST_MIN_ALIGN = 0.55f
+
+        /**
+         * 对齐均值低于此值即视为「网格不可信」。
+         *
+         * 与旧版 CalibrationPicker.usable 的 0.55 一致；供悬浮层判断是否需要
+         * 触发一次精修，避免各写一个阈值。
+         */
+        const val MIN_ALIGN = 0.55f
 
         /** 参与定标精修的锚点最低置信度（与 Yolo 端 REFINE_MIN_CONF 一致）。 */
         private const val ANCHOR_MIN_CONF = 0.85f
+
+        /** 自动精修的单次时间预算。只应作为「所有候选都失败」后的最后手段调用。 */
+        private const val REFINE_BUDGET_SECONDS = 6.0
 
         /**
          * 为某个游戏来源构造检测器。
@@ -169,6 +179,11 @@ class YoloDetector private constructor(
      *
      * [detect] 与 [YoloRecognizer] 都走这里，保证「归格」与「识别」用的是
      * **同一次**结果与同一份定标，不会各跑一遍、互相不一致。
+     *
+     * @param allowRefine 是否允许在结果不可信时自动精修网格。
+     *   默认 **false**：候选定标会逐个调用本方法做廉价打分，若每个都触发
+     *   精修（单次最长数秒），「点分」会被拖到十几秒。精修应由调用方在
+     *   所有候选都不行之后**只做一次**（见 [refineCalibration]）。
      */
     internal fun recognize(
         bitmap: Bitmap,
@@ -176,22 +191,31 @@ class YoloDetector private constructor(
         playerSide: Int = Recognizer.SIDE_AUTO,
         forcedSide: Int = Recognizer.SIDE_AUTO,
         checkScene: Boolean = true,
+        allowRefine: Boolean = false,
+        prior: Recognition? = null,
     ): Recognition {
         var used = calibration
-        var result = runRecognize(bitmap, used, playerSide, forcedSide, checkScene)
-        if (!trusted(result) && templates.pieceCount > 0) {
+        val started = System.nanoTime()
+        var result = runRecognize(bitmap, used, playerSide, forcedSide, checkScene, prior)
+        if (allowRefine && !trusted(result) && templates.pieceCount > 0) {
             val refined = runCatching {
                 CalibrationRefiner.refine(
                     bitmap, calibration, templates,
-                    maxCandidates = 16, maxSeconds = 6.0, source = source,
+                    maxCandidates = 16, maxSeconds = REFINE_BUDGET_SECONDS, source = source,
                 ).calibration
             }.getOrNull()
             if (refined != null && refined != calibration) {
                 Log.i(TAG, "refine used for ${source.key}")
                 used = refined
-                result = runRecognize(bitmap, used, playerSide, forcedSide, checkScene)
+                result = runRecognize(bitmap, used, playerSide, forcedSide, checkScene, null)
             }
         }
+        Log.i(
+            TAG,
+            "recognize ${(System.nanoTime() - started) / 1_000_000}ms " +
+                "pieces=${result.occupied().size} align=${result.alignmentMean()} " +
+                "refined=${used != calibration} incremental=${prior != null}",
+        )
 
         lastFit = GridFit()
         lastCalibration = used
@@ -224,11 +248,13 @@ class YoloDetector private constructor(
     fun refineCalibration(
         bitmap: Bitmap,
         start: Calibration,
-        maxSeconds: Double = 12.0,
+        maxSeconds: Double = REFINE_BUDGET_SECONDS,
+        shouldCancel: (() -> Boolean)? = null,
     ): CalibrationRefiner.Result =
         CalibrationRefiner.refine(
             bitmap, start, templates,
-            maxCandidates = 24, maxSeconds = maxSeconds, source = source,
+            maxCandidates = 24, maxSeconds = maxSeconds,
+            shouldCancel = shouldCancel, source = source,
         )
 
     // ---------------------------------------------------------------- 内部
@@ -240,6 +266,7 @@ class YoloDetector private constructor(
         playerSide: Int,
         forcedSide: Int,
         checkScene: Boolean,
+        prior: Recognition? = null,
     ): Recognition =
         Recognizer.recognize(
             bitmap, calibration, templates,
@@ -250,6 +277,7 @@ class YoloDetector private constructor(
             sampleRadius = source.sampleRadius,
             usePieceNet = source.usePieceNet,
             minDiskRatio = if (source.requireWarmDisk) source.minDiskRatio else 0f,
+            prior = prior,
         )
 
     /** 没有定标时（detectRaw 用）给一个覆盖大部分画面的猜测网格。 */
@@ -260,7 +288,7 @@ class YoloDetector private constructor(
     private fun trusted(result: Recognition): Boolean {
         val occupied = result.occupied()
         if (occupied.size < TRUST_MIN_PIECES) return false
-        return result.alignmentMean() >= TRUST_MIN_ALIGN
+        return result.alignmentMean() >= MIN_ALIGN
     }
 
     /** 把一颗棋子回推成一个像素框（x0,y0,x1,y1,score,cls），cls 由兵种推算。 */

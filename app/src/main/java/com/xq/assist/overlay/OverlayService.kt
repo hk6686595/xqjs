@@ -31,6 +31,7 @@ import com.xq.assist.core.Board
 import com.xq.assist.core.Fen
 import com.xq.assist.core.Iccs
 import com.xq.assist.core.Move
+import com.xq.assist.core.MoveInference
 import com.xq.assist.core.Notation
 import com.xq.assist.core.Pieces
 import com.xq.assist.core.Rules
@@ -222,6 +223,23 @@ class OverlayService : Service() {
     /** 最近一次「分」分析成功后的快照；实时跟随以它为基准。 */
     @Volatile
     private var lastSnapshot: Recognition? = null
+
+    /**
+     * 上次分析所用的游戏来源。
+     *
+     * 增量识别只在「同一游戏、同一分辨率、同一份定标」下才成立：换游戏或换
+     * 定标后旧快照的格子指纹与坐标系都不再对应，必须退回整盘识别。
+     */
+    @Volatile
+    private var lastAnalyzedSource: GameSource? = null
+
+    /**
+     * 上次分析的快照是否来自实时跟随。
+     *
+     * 跟随期间画面里有悬浮层标注，指纹被污染，不能用它当增量识别的基准。
+     */
+    @Volatile
+    private var snapshotFromLive = false
 
     /**
      * 画面上是否叠着箭头/信息卡。
@@ -926,6 +944,8 @@ class OverlayService : Service() {
 
         val updated = applyLiveMoves(snapshot, moves) ?: return
         lastSnapshot = updated
+        // 跟随得到的快照来自带标注的画面，不能作为增量识别的基准。
+        snapshotFromLive = true
         liveFirstMismatchAt = 0L
 
         // 判定已经确认：用这一帧给参考库补一份样本（后半盘光照/遮挡不同，
@@ -1443,55 +1463,142 @@ class OverlayService : Service() {
                     }
                 }
 
-                // 在多份定标之间择优：判据是「有子格数 + 对齐置信度」。
-                // 模板识别按定标取样，网格偏一点就认不准，所以识别内部会在
-                // 结果明显不可信时自动做一次对齐搜索（见 YoloDetector.recognize）；
-                // 这里负责在**多份已保存定标**之间挑最好的那一份。
+                // 增量识别：上一帧可信时，先只重识别「像素有变化」的格子，
+                // 再用规则反推这 1–2 步走了什么。反推不成立就回退整盘识别。
+                //
+                // 这一步是常态下的性能关键：整盘要跑 90 格 × (175 模板 NCC +
+                // 笔画 OCR + MLP)，而走一步只改动 2–4 格。去掉它之后每次「点分」
+                // 都要全量重认，实测明显变慢。
                 var usedCalibration = candidates.first()
                 var recognition: Recognition? = null
-                var bestScore = -1f
-                for (cal in candidates) {
-                    if (cancelRequested || token != analysisToken) return@Thread
-                    val r = YoloRecognizer.recognize(
-                        frame,
-                        cal,
-                        det,
-                        settings.playerSide,
-                        settings.forcedSideToMove,
-                        checkScene = false,
-                    )
-                    // 这次识别实际用的定标（可能已被内部自动精修替换）。
-                    val effective = det.lastCalibration ?: cal
-                    val occupied = r.occupied()
-                    if (occupied.isEmpty()) continue
-                    // 择优判据：**有子格数**优先，其次看吸附偏离（对齐质量）。
-                    val resid = occupied.map { it.alignmentConfidence }.average().toFloat()
-                    val score = occupied.size + resid * 4f
-                    // 只有**明显**更好才换。candidates 的第一份是最近保存的定标；
-                    // 几份相近时分数差往往不到 0.5，逐帧随机胜出会让选中定标
-                    // 来回跳（实测 3 份差约 12px，标注网格跟着抖）。
-                    if (recognition == null || score > bestScore + CAL_SCORE_EPS) {
-                        bestScore = score
-                        // 必须以**实际识别用的那份**为准，否则画出来的圆圈/箭头
-                        // 会与识别结果错位（YOLO 端靠 gridFit 修正，模板端靠换定标）。
-                        usedCalibration = effective
-                        recognition = r
+                var usedIncremental = false
+
+                val previous = lastSnapshot
+                val previousCal = lastCalibration
+                if (previous != null && previousCal != null &&
+                    !snapshotFromLive &&
+                    lastAnalyzedSource == settings.gameSource &&
+                    previousCal.imageWidth == frame.width &&
+                    previousCal.imageHeight == frame.height &&
+                    !previous.misaligned &&
+                    previous.reuseCells.isNotEmpty() &&
+                    Fen.playableReason(previous.board) == null
+                ) {
+                    val incremental = runCatching {
+                        YoloRecognizer.recognize(
+                            frame, previousCal, det,
+                            settings.playerSide, settings.forcedSideToMove,
+                            checkScene = false, prior = previous,
+                        )
+                    }.getOrNull()
+                    if (incremental != null) {
+                        val moves = MoveInference.infer(previous.board, incremental.board)
+                        if (moves != null) {
+                            recognition = incremental
+                            usedCalibration = det.lastCalibration ?: previousCal
+                            usedIncremental = true
+                            Log.i(TAG, "incremental ok moves=${moves.size}")
+                        }
                     }
                 }
 
-                // 逐份定标都没检出棋子：说明画面里不是棋盘，或者定标完全不对。
-                val first = recognition
+                if (!usedIncremental) {
+                    // 候选定标逐个做**廉价**识别打分（不精修）。
+                    // 每份候选都触发一次精修会把「点分」拖慢数倍。
+                    var bestScore = -1f
+                    for (cal in candidates) {
+                        if (cancelRequested || token != analysisToken) return@Thread
+                        val r = YoloRecognizer.recognize(
+                            frame,
+                            cal,
+                            det,
+                            settings.playerSide,
+                            settings.forcedSideToMove,
+                            checkScene = false,
+                        )
+                        // 这次识别实际用的定标（模板识别不会替换它，保留以防后续改动）。
+                        val effective = det.lastCalibration ?: cal
+                        val occupied = r.occupied()
+                        if (occupied.isEmpty()) continue
+                        // 择优判据：**有子格数**优先，其次看对齐质量。
+                        val resid = occupied.map { it.alignmentConfidence }.average().toFloat()
+                        val score = occupied.size + resid * 4f
+                        // 只有**明显**更好才换，避免几份相近定标之间逐帧乱跳。
+                        if (recognition == null || score > bestScore + CAL_SCORE_EPS) {
+                            bestScore = score
+                            usedCalibration = effective
+                            recognition = r
+                        }
+                    }
+                }
+
+                // 所有候选定标都不可用：这时才精修网格，而且**只精修一次**。
+                //
+                // 早期实现是每个候选各触发一次精修，候选留得多时（同一页面
+                // 反复微调会攒下好几份）「点分」会被拖到十几秒。模板识别按
+                // 定标取样，精修确实是唯一能救回偏网格的手段，但它应该是
+                // 最后手段，而不是每次识别的固定成本。
+                //
+                // 是否精修按「识别质量」判定，不按「棋子数量」：残局天然只有
+                // 几个子，按数量判会误触发几秒的精修。
+                var first = recognition
+                val needsRefine = first == null ||
+                    first.occupied().isEmpty() ||
+                    first.alignmentMean() < YoloDetector.MIN_ALIGN ||
+                    first.misaligned ||
+                    Fen.playableReason(first.board) != null
+                if (needsRefine) {
+                    main.post {
+                        if (token == analysisToken) {
+                            hintView?.update(
+                                usedCalibration, first?.flipped ?: false,
+                                null, emptyList(), "",
+                                "识别不可靠，正在自动校正网格…",
+                            )
+                        }
+                    }
+                    val refined = runCatching {
+                        det.refineCalibration(
+                            frame, usedCalibration,
+                            maxSeconds = AUTO_REFINE_SECONDS,
+                            shouldCancel = {
+                                cancelRequested || token != analysisToken || !isShowing
+                            },
+                        )
+                    }.getOrNull()
+                    if (refined != null && refined.reason == null &&
+                        refined.calibration != usedCalibration
+                    ) {
+                        val r = YoloRecognizer.recognize(
+                            frame, refined.calibration, det,
+                            settings.playerSide, settings.forcedSideToMove,
+                            checkScene = false,
+                        )
+                        // 精修后必须**真的更好**才采用：局面可开局，或至少质量更高。
+                        // 否则保留原结果，并照常把 issues 报给用户，不出错误箭头。
+                        if (r.occupied().isNotEmpty() &&
+                            (Fen.playableReason(r.board) == null ||
+                                r.alignmentMean() > (first?.alignmentMean() ?: 0f))
+                        ) {
+                            usedCalibration = det.lastCalibration ?: refined.calibration
+                            first = r
+                            recognition = r
+                            // 精修结果属于当前游戏，带上归属存下来，下次直接用。
+                            // 每游戏只留一份，所以这里只会替换、不会累积。
+                            CalibrationStore(this).save(
+                                usedCalibration.withGame(settings.gameSource),
+                            )
+                            Log.i(TAG, "refined ok pieces=${r.occupied().size}")
+                        }
+                    }
+                }
+
                 if (first == null) {
-                    val probe = YoloRecognizer.recognize(
-                        frame, candidates.first(), det,
-                        settings.playerSide, settings.forcedSideToMove,
-                    )
-                    // 把诊断信息带出来：用户能直接告诉我「模型没加载 / 输出形状异常 /
-                    // 定标不对」，而不是只有一句「没检测到棋子」。
+                    // 把诊断信息带出来：用户能直接告诉我「模板缺失 / 定标不对 /
+                    // 画面不是棋盘」，而不是只有一句「没检测到棋子」。
                     val diag = buildString {
-                        append("识别不可靠：")
-                        append(probe.issues.firstOrNull() ?: "没有检测到棋子")
-                        append("\n模型=").append(settings.gameSource.label)
+                        append("识别不可靠：没有检测到棋子")
+                        append("\n模板=").append(settings.gameSource.label)
                         append(" 定标=").append(candidates.size).append(" 份")
                         append(" 帧=").append(frame.width).append("x").append(frame.height)
                     }
@@ -1514,6 +1621,9 @@ class OverlayService : Service() {
                 // 这一帧是干净的整盘识别结果，实时跟随从它开始：
                 // 快照重置、帧差基准作废（接下来的画面里会有箭头）。
                 lastSnapshot = result
+                // 记录快照的「适用条件」：增量识别只在这些条件都满足时才可用。
+                lastAnalyzedSource = settings.gameSource
+                snapshotFromLive = false
                 livePaused = false
                 liveFirstMismatchAt = 0L
                 liveResetBaseline()
