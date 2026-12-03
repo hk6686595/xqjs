@@ -18,6 +18,8 @@ app/src/main/jniLibs/**/libnewgg.so
 
 # 第三方 APK（只用于取素材，不入库）
 *.apk
+# 但本工程自己发布的版本包要入库，方便直接取用
+!天天象棋助手-v*.apk
 
 # 切模板用的原始截图（已复制到 app/src/debug/assets/shots_jj）
 jj-pic/

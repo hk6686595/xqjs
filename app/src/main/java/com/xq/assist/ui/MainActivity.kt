@@ -303,12 +303,28 @@ class MainActivity : Activity() {
             onClick = {
                 startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
             }))
-        footer.addView(Design.subtitle(this, "v0.6.0 · 画面仅在本机识别，不上传").apply {
+        footer.addView(Design.subtitle(this, "v$appVersionName · 画面仅在本机识别，不上传").apply {
             setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 10f), 0, 0)
             setTextColor(Palette.INK_FAINT)
         })
         return footer
     }
+
+    /** 从 Manifest 读取版本号，避免界面文案与 build.gradle 各写一份而漂移。 */
+    private val appVersionName: String
+        get() = try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0L),
+                ).versionName ?: "?"
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+            }
+        } catch (t: Throwable) {
+            "?"
+        }
 
     // ------------------------------------------------------------ 状态渲染
 
