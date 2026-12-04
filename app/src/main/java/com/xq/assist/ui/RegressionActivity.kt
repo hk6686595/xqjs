@@ -11,16 +11,21 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.xq.assist.capture.CalibrationStore
 import com.xq.assist.capture.GameSource
+import com.xq.assist.capture.TemplateSet
 import com.xq.assist.capture.YoloDetector
 import com.xq.assist.capture.YoloRecognizer
+import com.xq.assist.core.Board
 import com.xq.assist.core.Pieces
 
 /**
- * 识别自测：把打包的实机截图喂给 YOLO，报告检出数量/类别分布/耗时/归格质量。
+ * 识别自测：把打包的实机截图喂给识别器，报告检出数量/类别分布/耗时/对齐质量。
  *
- * 截图放在 `assets/test/`，随包提供；这项自测**不依赖抓屏和定标**，
- * 用来回答「设备上跑的到底是哪一版权重、原生推理是否正常」——
- * 模型没换成功时先看这里，比在游戏里反复点「分」快得多。
+ * 每个「识别模板已就位」的游戏各测一遍（天天象棋 175 张、JJ 157 张），
+ * 所以切到 JJ 出问题时，这里能直接看出是模板缺失、定标缺失，还是
+ * 判空/木盘判据配错了。
+ *
+ * 识别走**真实定标**：模板识别按定标取样，没有定标就没有有意义的检出率，
+ * 所以该分辨率下没有定标时会明确 SKIP，而不是用假网格凑一个数字。
  */
 class RegressionActivity : Activity() {
 
@@ -93,23 +98,45 @@ class RegressionActivity : Activity() {
 
     private fun runAll(): String {
         val sb = StringBuilder()
-        // 自测永远针对天天象棋那套模板（样例图就是它），与主界面当前选的
-        // 「识别目标」无关——否则切到还没切模板的 JJ 时这里会误报缺模板。
-        val source = GameSource.TIAN_TIAN
+        // 每个已就位的模板集都跑一遍。以前写死只测天天象棋，JJ 那套
+        // 157 张模板从来没有自检过 —— 切到 JJ 出问题时完全不知道是模板缺失、
+        // 还是判空阈值/木盘判据配错了。
+        var anyRan = false
+        for (source in GameSource.entries) {
+            if (!TemplateSet.available(assets, source)) {
+                sb.append("${source.label}：跳过（assets/${source.templateDir}/ 为空）\n\n")
+                continue
+            }
+            anyRan = true
+            runSource(source, sb)
+        }
+        if (!anyRan) sb.append("FAIL 没有任何可用的识别模板\n")
+        return sb.toString()
+    }
+
+    /**
+     * 对一套模板跑自测。
+     *
+     * 识别一律走**真实定标**（该分辨率下已保存的那份）；没有定标就明确说
+     * 「无定标」，不再用假网格凑一个数字 —— 模板识别按定标取样，假网格
+     * 测出来的检出率与真实工况无关，只会误导。
+     */
+    private fun runSource(source: GameSource, sb: StringBuilder) {
+        sb.append("=== ${source.label}（${source.templateDir}）===\n")
         val detector = YoloDetector.forSource(applicationContext, source)
         if (detector == null) {
-            sb.append("FAIL 识别模板不可用（assets/${source.templateDir}/ 为空）\n")
-            return sb.toString()
+            sb.append("FAIL 模板加载失败\n\n")
+            return
         }
         val loadStart = System.nanoTime()
         val loaded = detector.load()
         val loadMs = (System.nanoTime() - loadStart) / 1_000_000
         if (!loaded) {
-            sb.append("FAIL 模板加载失败：assets/${source.templateDir}/\n")
-            return sb.toString()
+            sb.append("FAIL 模板加载失败：assets/${source.templateDir}/\n\n")
+            return
         }
-        sb.append("模型 ${source.label} · 版本戳 ${YoloDetector.modelStamp()}")
-        sb.append(" · 加载 ${loadMs}ms\n")
+        sb.append("模板 ${detector.templateCount} 张 · 加载 ${loadMs}ms\n")
+        if (detector.hasNet) sb.append("兵种 MLP：已加载\n")
 
         val bitmap = try {
             assets.open(SAMPLE).use { BitmapFactory.decodeStream(it) }
@@ -117,31 +144,49 @@ class RegressionActivity : Activity() {
             null
         }
         if (bitmap == null) {
-            sb.append("SKIP 缺少样例图 assets/$SAMPLE\n")
+            sb.append("SKIP 缺少样例图 assets/$SAMPLE\n\n")
             detector.release()
-            return sb.toString()
+            return
         }
-        sb.append("样例 $SAMPLE ${bitmap.width}×${bitmap.height}\n\n")
 
-        // ---- 1. 原始识别：不做吸附/归格，回答「模板本身认得准不准」----
-        val started = System.nanoTime()
-        val raw = detector.detectRaw(bitmap)
-        val detectMs = (System.nanoTime() - started) / 1_000_000
-        if (raw.isEmpty()) {
-            sb.append("FAIL 一个棋子都没识别出来：check assets/${source.templateDir} 是否完整\n")
+        val calibrations = CalibrationStore(this)
+            .candidatesFor(source, bitmap.width, bitmap.height)
+        if (calibrations.isEmpty()) {
+            sb.append("SKIP 该分辨率（${bitmap.width}×${bitmap.height}）下没有定标\n")
+            sb.append("     先在「定标」页为该游戏标一次，才能测出真实识别率\n\n")
             bitmap.recycle()
             detector.release()
-            return sb.toString()
+            return
         }
+        val cal = calibrations.first()
+
+        val started = System.nanoTime()
+        val recognition = YoloRecognizer.recognize(
+            bitmap, cal, detector,
+            com.xq.assist.engine.AnalysisSettings.SIDE_AUTO,
+            com.xq.assist.engine.AnalysisSettings.SIDE_AUTO,
+            checkScene = false,
+        )
+        val detectMs = (System.nanoTime() - started) / 1_000_000
+        val occupied = recognition.occupied()
+        if (occupied.isEmpty()) {
+            sb.append("FAIL 一个棋子都没识别出来\n")
+            sb.append("     模板 ${detector.templateCount} 张、定标 1 份；" +
+                "检查模板是否与该游戏画风一致\n\n")
+            bitmap.recycle()
+            detector.release()
+            return
+        }
+
         var scoreSum = 0f
         val counts = IntArray(14)
-        for (box in raw) {
-            val cls = box[5].toInt()
+        for (cell in occupied) {
+            val cls = detector.classIndex(cell.piece)
             if (cls in 0..13) counts[cls]++
-            scoreSum += box[4]
+            scoreSum += cell.confidence
         }
-        sb.append("原始识别 ${raw.size} 子 · ${detectMs}ms · ")
-        sb.append(String.format("平均置信度 %.3f\n", scoreSum / raw.size))
+        sb.append("识别 ${occupied.size} 子 · ${detectMs}ms · ")
+        sb.append(String.format("平均置信度 %.3f\n", scoreSum / occupied.size))
 
         // 类别分布：只列有检出的，一行放得下
         val parts = ArrayList<String>(14)
@@ -151,42 +196,33 @@ class RegressionActivity : Activity() {
             val name = Pieces.pieceName(Pieces.pieceOf(side, CLS_TYPE[cls % 7]))
             parts.add("$name×${counts[cls]}")
         }
-        sb.append("分布 ").append(parts.joinToString(" · ")).append("\n\n")
+        sb.append("分布 ").append(parts.joinToString(" · ")).append('\n')
+        sb.append(String.format("对齐均值 %.3f\n", recognition.alignmentMean()))
+        sb.append("翻转=${recognition.flipped} · ")
+        sb.append("轮走=${if (recognition.sideToMove == Pieces.RED) "红" else "黑"}\n")
+        if (recognition.issues.isNotEmpty()) {
+            sb.append("issues：${recognition.issues.joinToString("；")}\n")
+        }
 
-        // ---- 2. 归格：有该游戏的定标时，按真实流程再跑一次 ----
-        val calibrations = CalibrationStore(this)
-            .candidatesFor(source, bitmap.width, bitmap.height)
-        if (calibrations.isEmpty()) {
-            sb.append("归格 SKIP（该分辨率下没有定标）\n")
-        } else {
-            val cal = calibrations.first()
-            val detections = detector.detect(bitmap, cal)
-            val maxResid = detections.maxOfOrNull { it.residualPx } ?: 0f
-            val recognizer = YoloRecognizer.recognize(
-                bitmap, cal, detector,
-                com.xq.assist.engine.AnalysisSettings.SIDE_AUTO,
-                com.xq.assist.engine.AnalysisSettings.SIDE_AUTO,
-                checkScene = false,
-            )
-            sb.append("归格 吸附 ${detections.size}/${raw.size} · ")
-            sb.append(String.format("最大偏离 %.1fpx\n", maxResid))
-            sb.append("识别 ${recognizer.occupied().size} 子 · ")
-            sb.append("翻转=${recognizer.flipped} · ")
-            sb.append("轮走=${if (recognizer.sideToMove == Pieces.RED) "红" else "黑"}\n")
-            if (recognizer.issues.isNotEmpty()) {
-                sb.append("issues：${recognizer.issues.joinToString("；")}\n")
-            }
+        // 实时跟随专用判据：JJ 依赖木盘占比，这里顺带确认它真的生效了。
+        // 这条曾经是坏的：probeFrame 把 diskRatio 恒置 0，导致 JJ 跟随永远判空。
+        val probe = source.probeFrame(bitmap, cal)
+        val occupiedOnScreen = (0 until Board.SIZE).count { source.probeOccupied(probe.cells[it]) }
+        sb.append("跟随探测有子 $occupiedOnScreen 格")
+        if (source.requireWarmDisk) {
+            val withDisk = (0 until Board.SIZE).count { probe.cells[it]?.let { c ->
+                c.pieceDarkRatio >= source.emptyDarkRatioMax * 0.6f && c.diskRatio >= source.minDiskRatio
+            } == true }
+            sb.append("（木盘判据命中 $withDisk 格）")
         }
         sb.append('\n')
 
-        // ---- 3. 结论 ----
-        // 满盘开局应有 32 子；模板识别的门槛放到 24，留出误检/漏检余量。
-        val pass = raw.size >= 24
+        // 满盘开局应有 32 子；门槛放到 24，留出误检/漏检余量。
+        val pass = occupied.size >= 24
         sb.append(if (pass) "PASS" else "FAIL")
-        sb.append(" 判定门槛 24 子（满盘 32 子）\n")
+        sb.append(" 判定门槛 24 子（满盘 32 子）\n\n")
 
         bitmap.recycle()
         detector.release()
-        return sb.toString()
     }
 }

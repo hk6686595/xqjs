@@ -66,13 +66,6 @@ class YoloDetector private constructor(
             }
             return YoloDetector(source, TemplateSet.load(assets, source))
         }
-
-        /** 自测页显示用的版本戳：模板数与 MLP 是否就位。 */
-        fun modelStamp(): String {
-            // 自测页只是展示，拿不到 Context 时给固定描述即可，
-            // 真正的模板可用性由 forSource() 判定。
-            return "模板识别"
-        }
     }
 
     /** 原生推理是否可用。模板方案加载即成功，保留字段以匹配上游用法。 */
@@ -97,6 +90,12 @@ class YoloDetector private constructor(
         if (!isLoaded) Log.w(TAG, "template set empty for ${source.key}")
         return isLoaded
     }
+
+    /** 模板里的棋子种类数（14 类满编即 14）。自测页展示用。 */
+    val templateCount: Int get() = templates.pieceCount
+
+    /** 兵种分类 MLP 是否随包提供（JJ 不使用它，缺失属正常）。 */
+    val hasNet: Boolean get() = templates.net != null
 
     fun release() {
         isLoaded = false
@@ -127,29 +126,6 @@ class YoloDetector private constructor(
         val isIdentity: Boolean
             get() = kotlin.math.abs(kx - 1f) < 1e-4f && kotlin.math.abs(tx) < 1e-4f &&
                 kotlin.math.abs(ky - 1f) < 1e-4f && kotlin.math.abs(ty) < 1e-4f
-    }
-
-    /**
-     * 只做整盘识别、不做自动精修兜底，返回原始检测。
-     *
-     * 诊断用：回答「模板本身能不能认出棋子」与「精修是否把它改坏了」。
-     */
-    fun detectRaw(
-        bitmap: Bitmap,
-        conf: Float = 0f,
-        iou: Float = 0f,
-    ): List<FloatArray> {
-        val cal = guessCalibration(bitmap)
-        val result = runRecognize(
-            bitmap, cal,
-            Recognizer.SIDE_AUTO, Recognizer.SIDE_AUTO, checkScene = false,
-        )
-        val out = ArrayList<FloatArray>(result.occupied().size)
-        for (cell in result.occupied()) {
-            if (conf > 0f && cell.confidence < conf) continue
-            out.add(cellToBox(bitmap, cal, cell))
-        }
-        return out
     }
 
     /**
@@ -280,10 +256,6 @@ class YoloDetector private constructor(
             prior = prior,
         )
 
-    /** 没有定标时（detectRaw 用）给一个覆盖大部分画面的猜测网格。 */
-    private fun guessCalibration(bitmap: Bitmap): Calibration =
-        Calibration(0.04f, 0.96f, 0.16f, 0.84f, bitmap.width, bitmap.height, source.key)
-
     /** 首轮结果是否可信：棋子数够、对齐均值够。 */
     private fun trusted(result: Recognition): Boolean {
         val occupied = result.occupied()
@@ -291,20 +263,8 @@ class YoloDetector private constructor(
         return result.alignmentMean() >= MIN_ALIGN
     }
 
-    /** 把一颗棋子回推成一个像素框（x0,y0,x1,y1,score,cls），cls 由兵种推算。 */
-    private fun cellToBox(bitmap: Bitmap, calibration: Calibration, cell: CellGuess): FloatArray {
-        val (cx, cy) = calibration.point(cell.x, cell.y, bitmap.width, bitmap.height)
-        val (cw, ch) = calibration.cellSize(bitmap.width, bitmap.height)
-        val half = min(cw, ch) * 0.34f
-        val cls = classIndex(cell.piece)
-        return floatArrayOf(
-            cx - half, cy - half, cx + half, cy + half,
-            cell.confidence, cls.toFloat(),
-        )
-    }
-
     /** 棋子码 -> 类别下标：红 0..6（车马象士将炮兵），黑 7..13。 */
-    private fun classIndex(piece: Int): Int {
+    fun classIndex(piece: Int): Int {
         val type = com.xq.assist.core.Pieces.typeOf(piece)
         val side = com.xq.assist.core.Pieces.sideOf(piece)
         // 类别顺序：车 马 象 士 将 炮 兵

@@ -119,12 +119,14 @@ enum class GameSource(
     /**
      * 按本来源的取样半径做轻量帧探测（实时跟随用，不做兵种分类）。
      *
-     * 与整盘识别无关：这条路径不加载模型，100ms 一轮也只有几毫秒。
+     * 木盘占比只在 [requireWarmDisk] 的来源（JJ）计算：这条判据是 JJ 判空的
+     * 一半，而天天象棋根本不用它，白算会让 100ms 一轮的跟随多一次内层循环。
      */
     fun probeFrame(
         bitmap: Bitmap,
         calibration: Calibration,
-    ): PixelProbe.FrameProbe = PixelProbe.probeFrame(bitmap, calibration, sampleRadius)
+    ): PixelProbe.FrameProbe =
+        PixelProbe.probeFrame(bitmap, calibration, sampleRadius, computeDisk = requireWarmDisk)
 
     /**
      * 某个探测格是否算「有棋子」。与整盘识别的判空规则一致。

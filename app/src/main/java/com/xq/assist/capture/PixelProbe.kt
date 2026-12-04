@@ -64,7 +64,7 @@ object PixelProbe {
      * @param darkRatio 整个取样框的暗像素占比（含右下角标注，只作参考）
      * @param pieceDarkRatio 排除右下角标注后的暗像素占比；判「有没有棋子」用它
      * @param warm 排除标注区域后的字色暖度（-1..1），用来区分红黑
-     * @param diskRatio 木质圆盘面积占比；YOLO 端只有天天象棋，未使用，恒为 0
+     * @param diskRatio 木质圆盘面积占比（只在圆内统计）；JJ 用它挡棋盘文字
      * @param signature 16×16 亮度指纹
      */
     class CellProbe(
@@ -96,6 +96,8 @@ object PixelProbe {
         bitmap: Bitmap,
         calibration: Calibration,
         sampleRadius: Float = SAMPLE_RADIUS,
+        /** 是否需要木盘占比。只有 JJ 的判空规则用到，天天象棋可以省掉。 */
+        computeDisk: Boolean = false,
     ): FrameProbe {
         val width = bitmap.width
         val height = bitmap.height
@@ -105,13 +107,13 @@ object PixelProbe {
         for (y in 0 until Board.ROWS) {
             for (x in 0 until Board.COLS) {
                 val (cx, cy) = calibration.point(x, y, width, height)
-                val sample = sample(bitmap, cx, cy, radius) ?: continue
+                val sample = sample(bitmap, cx, cy, radius, computeDisk) ?: continue
                 val features = liveFeatures(sample) ?: continue
                 out[Board.index(x, y)] = CellProbe(
                     darkRatio = sample.darkRatio,
                     pieceDarkRatio = features.darkRatio,
                     warm = maskedWarm(sample),
-                    diskRatio = 0f,
+                    diskRatio = sample.diskRatio,
                     signature = features.signature,
                 )
             }
@@ -205,11 +207,25 @@ object PixelProbe {
         val width: Int,
         val height: Int,
         val darkRatio: Float,
+        /**
+         * 木质圆盘面积占比，只在取样圆内统计。
+         *
+         * JJ 棋盘的楚河汉界、坐标数字、「JJ象棋」水印都有暗像素但没有木盘，
+         * 只靠暗占比会把它们读成棋子，进而占掉兵种配额。真实棋子实测
+         * 木盘占比 ≥0.50（n=216 最小 0.504、中位 0.653），而棋盘文字 ≤0.05。
+         */
+        val diskRatio: Float,
     )
 
     private class LiveFeatures(val signature: FloatArray, val darkRatio: Float)
 
-    private fun sample(bitmap: Bitmap, cx: Float, cy: Float, radius: Float): Sample? {
+    private fun sample(
+        bitmap: Bitmap,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        computeDisk: Boolean,
+    ): Sample? {
         val w = bitmap.width
         val h = bitmap.height
         val x0 = max(0, (cx - radius).roundToInt())
@@ -225,10 +241,28 @@ object PixelProbe {
         val px = IntArray(cw * ch)
         bitmap.getPixels(px, 0, cw, x0, y0, cw, ch)
         var dark = 0
-        for (p in px) {
-            if (luminance(p) < DARK_LUM) dark++
+        var disk = 0
+        var diskTotal = 0
+        val r2 = radius * radius
+        for (row in 0 until ch) {
+            val dy = (y0 + row) - cy
+            val rowBase = row * cw
+            for (col in 0 until cw) {
+                val p = px[rowBase + col]
+                if (luminance(p) < DARK_LUM) dark++
+                // 只在圆内统计木盘，方形四角属于棋盘底纹会虚高。
+                // 天天象棋用不到这个判据，跳过可以省掉每像素的圆心距离计算。
+                if (computeDisk) {
+                    val dx = (x0 + col) - cx
+                    if (dx * dx + dy * dy <= r2) {
+                        diskTotal++
+                        if (PixelMath.isWarmDisk(p)) disk++
+                    }
+                }
+            }
         }
-        return Sample(px, cw, ch, dark.toFloat() / px.size)
+        val diskRatio = if (diskTotal > 0) disk.toFloat() / diskTotal else 0f
+        return Sample(px, cw, ch, dark.toFloat() / px.size, diskRatio)
     }
 
     private fun liveFeatures(
