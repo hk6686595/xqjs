@@ -98,6 +98,15 @@ class OverlayService : Service() {
         /** 整盘吻合度达到这个值才认为「局面和画面仍然对得上」。 */
         private const val LIVE_RECOVER_SCORE = 0.75f
 
+        /**
+         * 暂停后「能恢复」的阈值，故意比 [LIVE_RECOVER_SCORE] 低一些。
+         *
+         * 两个方向的要求不对称：确认「这一步就是它」要保守（错了会画错一整盘），
+         * 而确认「现在可以重新跟了」只需足够可信。以前两边都用 0.75，
+         * 结果是暂停之后稍有遮挡/高亮就永远恢复不了，只能点「分」。
+         */
+        private const val LIVE_RESUME_SCORE = 0.62f
+
 
         /** 流式 info 刷界面最短间隔。 */
         private const val INFO_THROTTLE_MS = 120L
@@ -785,6 +794,7 @@ class OverlayService : Service() {
     private val liveTick = object : Runnable {
         override fun run() {
             if (!liveRunning) return
+            val started = SystemClock.elapsedRealtime()
             try {
                 val active = settings.liveLabels && settings.showCellLabels &&
                     isShowing && !busy && !editing &&
@@ -799,7 +809,15 @@ class OverlayService : Service() {
             } catch (t: Throwable) {
                 Log.w(TAG, "live step failed", t)
             } finally {
-                if (liveRunning) liveHandler?.postDelayed(this, LIVE_INTERVAL_MS)
+                if (liveRunning) {
+                    // 这一轮可能因为多层搜索/追赶跑了几百毫秒。固定 100ms 补发
+                    // 会让事件在队列里堆积——上一轮还没画完下一轮又开始，界面
+                    // 反而更卡。这里按「本轮实际耗时」补足到目标节拍；真的超时
+                    // 就立刻跑下一轮（至少留 20ms 让主线程画一帧）。
+                    val spent = SystemClock.elapsedRealtime() - started
+                    val delay = maxOf(20L, LIVE_INTERVAL_MS - spent)
+                    liveHandler?.postDelayed(this, delay)
+                }
             }
         }
     }
@@ -1038,8 +1056,17 @@ class OverlayService : Service() {
         Log.i(
             TAG,
             "live update moves=${moves.size} " +
-                "score=${String.format(java.util.Locale.US, "%.3f", located.score)}",
+                "score=${String.format(java.util.Locale.US, "%.3f", located.score)}" +
+                if (moves.size >= 3) " (追上 ${moves.size} 手)" else "",
         )
+        // 一次追上多手时给个提示：用户会看到标注「跳着」更新，
+        // 不说一声容易以为是识别错了。
+        if (moves.size >= 3) {
+            main.post {
+                if (!isShowing || busy) return@post
+                hintView?.flashNotice("已自动追赶上 ${moves.size} 手")
+            }
+        }
         main.post {
             if (!isShowing || busy) return@post
             hintView?.showLiveCells(updated.cells)
@@ -1083,7 +1110,7 @@ class OverlayService : Service() {
         val score = LiveTracker.score(
             snapshot.board, snapshot.flipped, probe, refs, source,
         )
-        if (score < LIVE_RECOVER_SCORE) return false
+        if (score < LIVE_RESUME_SCORE) return false
 
         livePaused = false
         liveFirstMismatchAt = 0L

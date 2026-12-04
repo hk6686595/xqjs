@@ -60,6 +60,24 @@ object LiveTracker {
     private const val THREE_PLY_TIME_NS = 180_000_000L
     private const val THREE_PLY_BUDGET = 900
 
+    /**
+     * 追上多手的贪心串联：三层还不够时，用「逐层贪心 + 整盘校验」继续往前推。
+     *
+     * 为什么需要：对手快走（限时赛里常见）或用户切走一会儿，画面可能已经
+     * 过去了 4–8 手。固定层数的全搜索会组合爆炸，但**贪心**只要每层挑当前
+     * 整盘分最高的那一步、然后以新局面对下一层重新打分即可，每层成本
+     * 与一层搜索相当。
+     *
+     * 安全性靠两道闸：每层仍要求「起点在画面上已空、落点在画面上有子」
+     * 的强剪枝；整体最多追加 [CATCHUP_MAX_PLIES] 手，且总耗时受
+     * [CATCHUP_TIME_NS] 约束。追不上就返回 null，由调用方走暂停流程。
+     */
+    private const val CATCHUP_MAX_PLIES = 6
+    private const val CATCHUP_TIME_NS = 220_000_000L
+
+    /** 贪心每层至少要达到的整盘分，避免把噪声当成着法一路串下去。 */
+    private const val CATCHUP_MIN_STEP_SCORE = 0.55f
+
     /** 一枚棋子的参考：字形指纹 + 字色暖度（区分红黑同形字）。 */
     class Ref(val shape: FloatArray, val warm: Float)
 
@@ -204,10 +222,78 @@ object LiveTracker {
             }
         }
 
+        // 三层还追不上（对手快走 / 切走较久）：逐层贪心继续往前推。
+        // 这是「偶尔标注跟不上」最直接的解法——以前只能等 4 秒暂停再点「分」。
+        if (bestScore < MATCH_ACCEPT || bestScore - second < MARGIN_MIN) {
+            val catchUp = catchUpGreedy(board, refs, probe, source, flipped)
+            if (catchUp != null && catchUp.value > bestScore) {
+                second = maxOf(second, bestScore)
+                bestScore = catchUp.value
+                best = catchUp.moves
+            }
+        }
+
         if (best.isEmpty()) return null
         if (bestScore < MATCH_ACCEPT) return null
         if (bestScore - second < MARGIN_MIN) return null
         return Located(best, bestScore)
+    }
+
+    /**
+     * 逐层贪心追赶：每一步只挑当前整盘分最高的合法着法，走出后继续。
+     *
+     * 与全搜索的区别是**不做回溯**——代价是可能错过「先弃子再吃回」这类
+     * 组合，收益是层数可以做到 6 手而不爆炸。实时跟随的目标是「跟上画面」，
+     * 不是求最优解释；只要最终整盘分够高，就说明这一串着法确实能还原画面。
+     *
+     * @return 追上时的着法序列与最终整盘分；追不上返回 null
+     */
+    private fun catchUpGreedy(
+        board: Board,
+        refs: Refs,
+        probe: PixelProbe.FrameProbe,
+        source: GameSource,
+        flipped: Boolean,
+    ): Evaluator.TwoPly? {
+        val deadline = System.nanoTime() + CATCHUP_TIME_NS
+        val moves = ArrayList<Move>(CATCHUP_MAX_PLIES)
+        var current = board
+        var lastStepScore = -2f
+
+        for (step in 0 until CATCHUP_MAX_PLIES) {
+            if (System.nanoTime() >= deadline) break
+            val evaluator = Evaluator(current, probe, refs, source, flipped)
+            if (evaluator.value() >= MATCH_ACCEPT) break
+
+            var stepBest: Move? = null
+            var stepValue = -2f
+            for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+                for (move in Rules.genLegalMoves(current, side)) {
+                    // 起点画面上还有子 → 这一步还没发生；落点画面上没子 →
+                    // 这一步不可能发生。两条强剪枝，与单层搜索一致。
+                    if (evaluator.occupiedOnScreenAt(move.from)) continue
+                    if (!evaluator.occupiedOnScreenAt(move.to)) continue
+                    val value = evaluator.after(move)
+                    if (value > stepValue) {
+                        stepValue = value
+                        stepBest = move
+                    }
+                }
+            }
+            val move = stepBest ?: break
+            // 这一层的最佳解释都没达到门槛，说明再往下推只是在拟合噪声。
+            if (stepValue < CATCHUP_MIN_STEP_SCORE) break
+            moves.add(move)
+            lastStepScore = stepValue
+            current = Rules.makeMove(current, move)
+        }
+
+        if (moves.isEmpty()) return null
+        // 用最终局面的整盘分做验收，而不是信任中间任何一步的分数：
+        // 贪心可能一路挑到局部最优却与原画面不符，这一步是唯一的闸门。
+        val finalScore = score(current, flipped, probe, refs, source)
+        if (finalScore < MATCH_ACCEPT) return null
+        return Evaluator.TwoPly(maxOf(finalScore, lastStepScore), moves)
     }
 
     /**

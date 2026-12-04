@@ -216,6 +216,27 @@ class HintView(context: Context) : View(context) {
     }
 
     /**
+     * 短暂提示一行字（例如「已自动追赶上 3 手」），几秒后自动消失。
+     *
+     * 与 [setInfo] 的区别：这里不动信息卡的其余内容，也不改 [overlayDirty] ——
+     * 它是纯提示，不该影响「箭头是否可见」的判断（那会影响抓帧时摘窗口的逻辑）。
+     */
+    fun flashNotice(text: String) {
+        val token = ++flashToken
+        notice = text
+        invalidate()
+        postDelayed({
+            // 期间若又来了新提示，别把后来的那条一起清掉。
+            if (token == flashToken) {
+                notice = null
+                invalidate()
+            }
+        }, 2_500L)
+    }
+
+    private var flashToken = 0
+
+    /**
      * 画面上是否有箭头/信息卡这类会污染抓帧的内容。
      *
      * 用一个 volatile 标记而不是直接读 [bestMove]/[infoLines]：实时跟随在
