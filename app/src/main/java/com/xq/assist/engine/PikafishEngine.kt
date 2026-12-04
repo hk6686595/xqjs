@@ -243,7 +243,10 @@ class PikafishEngine(
         runCatching {
             if (p.isAlive) {
                 send("quit")
-                p.waitFor(2, TimeUnit.SECONDS)
+                // 只等 500ms：这个函数在切引擎时会被调用，多等一秒没有收益，
+                // 反而拖住调用方。等不到就 destroy()——引擎没有需要优雅退出的
+                // 持久化状态，强杀是安全的。
+                p.waitFor(500, TimeUnit.MILLISECONDS)
             }
         }
         kill()

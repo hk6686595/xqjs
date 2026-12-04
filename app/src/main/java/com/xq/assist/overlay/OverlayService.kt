@@ -2168,15 +2168,24 @@ class OverlayService : Service() {
         }
 
         SettingsStore.save(this, settings)
-        cancelAutoAnalysis()
-        // close() 内部会关掉当前实例；下次 get() 按新 kind 重建。
-        EngineHolder.close()
         applyEngineChipLook(engineChip ?: return)
         toast("引擎：${next.label}")
-        // 预热放到后台，避免阻塞 UI（皮卡鱼要加载 48MB NNUE）。
+        cancelAutoAnalysis()
+
+        // **关闭旧引擎必须放到后台线程**。
+        //
+        // PikafishEngine.close() 是 @Synchronized 且内部会 waitFor(2s) 等进程退出；
+        // 若后台分析线程此刻正卡在 analyse 的读行上，主线程要连着等两段。
+        // 之前这里直接在主线程调 EngineHolder.close()，实测触发过 ANR
+        // （Input dispatching timed out，5 秒），系统直接把整个应用杀掉。
+        // 现在主线程只更新界面状态，销毁与预热都在后台串行完成。
         Thread {
-            runCatching { EngineHolder.warmUp(this, settings) }
-                .onFailure { Log.w(TAG, "warm up ${next.key} failed", it) }
+            runCatching { EngineHolder.close() }
+                .onFailure { Log.w(TAG, "close ${latest.engineKind.key} failed", it) }
+            // 重建 + 预热同样在后台：皮卡鱼要加载 48MB NNUE，佳佳要起进程。
+            runCatching {
+                EngineHolder.warmUp(this, settings)
+            }.onFailure { Log.w(TAG, "warm up ${next.key} failed", it) }
         }.start()
     }
 

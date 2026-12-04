@@ -126,18 +126,32 @@ object EngineHolder {
         settings: AnalysisSettings = SettingsStore.load(context),
     ): AnalysisEngine {
         synchronized(this) {
-            engine?.close()
+            // 先把引用摘下来再关：close() 可能要等 2 秒（进程退出），
+            // 期间其它线程若调用 get() 会拿到一个正在关闭的实例。
+            val old = engine
             engine = null
             config = null
+            runCatching { old?.close() }
         }
         return get(context, settings)
     }
 
+    /**
+     * 关闭并清空当前引擎。
+     *
+     * **不要在 UI 线程调用**：`PikafishEngine.close()` 内部会 `waitFor(2s)`
+     * 等引擎进程退出，主线程阻塞超过 5 秒就会触发 ANR（系统直接杀应用）。
+     * 悬浮层切引擎已经改成在后台线程调这里。
+     *
+     * 先把引用摘掉再关，保证并发调用 `get()` 的线程不会拿到正在销毁的实例。
+     */
     fun close() {
-        synchronized(this) {
-            engine?.close()
+        val old = synchronized(this) {
+            val e = engine
             engine = null
             config = null
+            e
         }
+        runCatching { old?.close() }
     }
 }
