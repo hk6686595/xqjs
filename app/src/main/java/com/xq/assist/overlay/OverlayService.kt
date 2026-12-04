@@ -73,6 +73,14 @@ class OverlayService : Service() {
         /** 「分」旁边并排的圆片数量：轮走方 / 棋子标注 / 切换引擎。 */
         private const val CHIP_SLOTS = 3
 
+        /**
+         * 按钮底色透明度：50%。
+         *
+         * 悬浮层压在棋盘上，实心底会把棋子挡死；半透明既看得见下面的棋子，
+         * 又足够把「分」这类文字衬出来。128/255 ≈ 50%。
+         */
+        private const val CHIP_FILL_ALPHA = 128
+
         /** 诊断帧归档组数上限（每组 png + txt）。 */
         private const val DIAG_ARCHIVE_KEEP = 20
 
@@ -212,6 +220,20 @@ class OverlayService : Service() {
         trigger.y + (trigger.height - chipSizePx()) / 2
 
     private fun chipSizePx(): Int = (44 * resources.displayMetrics.density).toInt()
+
+    /**
+     * 圆形底 + 50% 透明的按钮背景。
+     *
+     * 不能用 setBackgroundColor：那是方形，四个按钮并排时会看成一块灰板。
+     * 这里统一走 OVAL 形状，圆片在小尺寸下也更像「悬浮按钮」。
+     *
+     * @param rgb 只取 RGB，透明度统一由 [CHIP_FILL_ALPHA] 决定
+     */
+    private fun circleBackground(rgb: Int): android.graphics.drawable.GradientDrawable =
+        android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(Color.argb(CHIP_FILL_ALPHA, Color.red(rgb), Color.green(rgb), Color.blue(rgb)))
+        }
 
     /** 帧差比较复用的像素缓冲（只在分析 worker 线程上用）。 */
     private var diffPixelsA = IntArray(0)
@@ -378,7 +400,7 @@ class OverlayService : Service() {
             textSize = 20f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(215, 76, 122, 107))
+            setBackground(circleBackground(Color.rgb(76, 122, 107)))
             setOnTouchListener(DragTouch())
         }
 
@@ -403,8 +425,9 @@ class OverlayService : Service() {
             textSize = 14f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.argb(200, 70, 96, 100))
-            setOnClickListener { cycleForcedSide() }
+            setBackground(circleBackground(Color.rgb(70, 96, 100)))
+            // 拖任意一个按钮都能整体移动；没拖动才算点击。
+            setOnTouchListener(ChipDragTouch { cycleForcedSide() })
         }
         val cp = WindowManager.LayoutParams(
             chipSize, chipSize,
@@ -427,7 +450,7 @@ class OverlayService : Service() {
             textSize = 13f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setOnClickListener { toggleCellLabels() }
+            setOnTouchListener(ChipDragTouch { toggleCellLabels() })
             applyLabelChipLook(this, settings.showCellLabels)
         }
         val lp = WindowManager.LayoutParams(
@@ -450,7 +473,7 @@ class OverlayService : Service() {
             textSize = 14f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setOnClickListener { cycleEngine() }
+            setOnTouchListener(ChipDragTouch { cycleEngine() })
             applyEngineChipLook(this)
         }
         val ep = WindowManager.LayoutParams(
@@ -2090,7 +2113,7 @@ class OverlayService : Service() {
     private fun labelChipText(on: Boolean): String = if (on) "注" else "隐"
 
     private fun labelChipColor(on: Boolean): Int =
-        if (on) Color.argb(200, 70, 96, 100) else Color.argb(180, 52, 56, 54)
+        if (on) Color.rgb(70, 96, 100) else Color.rgb(52, 56, 54)
 
     /**
      * 悬浮层上直接切换引擎：皮卡鱼 → 佳佳 → 象眼 循环。
@@ -2142,14 +2165,16 @@ class OverlayService : Service() {
         val kind = settings.engineKind
         val unavailable = EngineHolder.unavailableReason(this, kind) != null
         chip.text = engineChipText(kind)
-        chip.setBackgroundColor(
-            if (unavailable) Color.argb(180, 52, 56, 54) else Color.argb(200, 76, 122, 107),
+        chip.setBackground(
+            circleBackground(
+                if (unavailable) Color.rgb(52, 56, 54) else Color.rgb(76, 122, 107),
+            ),
         )
     }
 
     private fun applyLabelChipLook(chip: TextView, on: Boolean) {
         chip.text = labelChipText(on)
-        chip.setBackgroundColor(labelChipColor(on))
+        chip.setBackground(circleBackground(labelChipColor(on)))
         chip.alpha = if (on) 1f else 0.62f
     }
 
@@ -2428,7 +2453,36 @@ class OverlayService : Service() {
             .forEach { runCatching { it.delete() } }
     }
 
-    /** 按住拖动改位置；短按分析；长按进入网格微调；微调模式下点按保存。 */
+    /**
+     * 把「分」移到新位置，并让它旁边的三个圆片同步重排。
+     *
+     * 抽出来是因为四个按钮各自都能拖：不论抓的是哪一个，最终都是移动
+     * 「分」的坐标、其余圆片按槽位重新算位置 —— 这样它们永远保持并排。
+     */
+    private fun moveAll(manager: WindowManager) {
+        val params = triggerParams ?: return
+        // 注意：只能拿「分」自己的 View 去套 triggerParams。拖圆片时若把
+        // triggerParams 传给圆片的 updateViewLayout，圆片会被改成「分」的
+        // 尺寸与位置，直接错位。
+        trigger?.let { runCatching { manager.updateViewLayout(it, params) } }
+        sideChipParams?.let { cp ->
+            cp.x = chipLeftFor(params, 0)
+            cp.y = chipTopFor(params)
+            runCatching { sideChip?.let { manager.updateViewLayout(it, cp) } }
+        }
+        labelChipParams?.let { lp ->
+            lp.x = chipLeftFor(params, 1)
+            lp.y = chipTopFor(params)
+            runCatching { labelChip?.let { manager.updateViewLayout(it, lp) } }
+        }
+        engineChipParams?.let { ep ->
+            ep.x = chipLeftFor(params, 2)
+            ep.y = chipTopFor(params)
+            runCatching { engineChip?.let { manager.updateViewLayout(it, ep) } }
+        }
+    }
+
+    /** 「分」按钮的触摸：拖动整体；单击分析；长按（或编辑中单击）进入/保存网格微调。 */
     private inner class DragTouch : View.OnTouchListener {
         private var downX = 0f
         private var downY = 0f
@@ -2457,22 +2511,7 @@ class OverlayService : Service() {
                     if (moved) {
                         params.x = startX + dx.toInt()
                         params.y = startY + dy.toInt()
-                        runCatching { manager.updateViewLayout(view, params) }
-                        sideChipParams?.let { cp ->
-                            cp.x = chipLeftFor(params, 0)
-                            cp.y = chipTopFor(params)
-                            runCatching { sideChip?.let { manager.updateViewLayout(it, cp) } }
-                        }
-                        labelChipParams?.let { lp ->
-                            lp.x = chipLeftFor(params, 1)
-                            lp.y = chipTopFor(params)
-                            runCatching { labelChip?.let { manager.updateViewLayout(it, lp) } }
-                        }
-                        engineChipParams?.let { ep ->
-                            ep.x = chipLeftFor(params, 2)
-                            ep.y = chipTopFor(params)
-                            runCatching { engineChip?.let { manager.updateViewLayout(it, ep) } }
-                        }
+                        moveAll(manager)
                     }
                     return true
                 }
@@ -2488,6 +2527,55 @@ class OverlayService : Service() {
                             else -> analyseNow()
                         }
                     }
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /**
+     * 圆片的触摸：拖动时**整体移动**（与抓「分」完全一样），没拖动才算点击。
+     *
+     * 早期只有「分」能拖，三个圆片只能点。用户想把这一排挪个位置时，
+     * 手指正好按在圆片上就会触发一次切换（换引擎/换轮走方/关标注），
+     * 属于纯粹的误操作。现在四个按钮都是「拖 = 移动、点 = 功能」。
+     */
+    private inner class ChipDragTouch(
+        private val onTap: () -> Unit,
+    ) : View.OnTouchListener {
+        private var downX = 0f
+        private var downY = 0f
+        private var startX = 0
+        private var startY = 0
+        private var moved = false
+
+        override fun onTouch(view: View, event: MotionEvent): Boolean {
+            val params = triggerParams ?: return false
+            val manager = wm ?: return false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    // 圆片本身不动，位移是加到「分」上的，所以起点取「分」的坐标。
+                    startX = params.x
+                    startY = params.y
+                    moved = false
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (abs(dx) > 12f || abs(dy) > 12f) moved = true
+                    if (moved) {
+                        params.x = startX + dx.toInt()
+                        params.y = startY + dy.toInt()
+                        moveAll(manager)
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) onTap()
                     return true
                 }
             }
