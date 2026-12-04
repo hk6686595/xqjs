@@ -70,6 +70,9 @@ class OverlayService : Service() {
          */
         private const val LIVE_INTERVAL_MS = 100L
 
+        /** 「分」旁边并排的圆片数量：轮走方 / 棋子标注 / 切换引擎。 */
+        private const val CHIP_SLOTS = 3
+
         /** 诊断帧归档组数上限（每组 png + txt）。 */
         private const val DIAG_ARCHIVE_KEEP = 20
 
@@ -190,14 +193,15 @@ class OverlayService : Service() {
     /**
      * 「分」按钮旁边留给圆片的位置：优先贴左侧，贴边时整体翻到右侧。
      *
-     * [slot] 0 = 轮走方，1 = 棋子标注。**两个圆片必须落在同一侧**：一个在
-     * 左一个在右时手指要跳着找，贴着屏幕边缘拖动时更明显。所以是否翻边
-     * 按「最外侧那个槽位放得下吗」判断，而不是逐个圆片各判各的。
+     * [slot] 0 = 轮走方，1 = 棋子标注，2 = 切换引擎。**三个圆片必须落在同一侧**：
+     * 一个在左一个在右时手指要跳着找，贴着屏幕边缘拖动时更明显。所以是否
+     * 翻边按「最外侧那个槽位放得下吗」判断（预留 [CHIP_SLOTS] 整列），
+     * 而不是逐个圆片各判各的 —— 否则会出现前两个在左、第三个翻到右边的割裂。
      */
     private fun chipLeftFor(trigger: WindowManager.LayoutParams, slot: Int = 0): Int {
         val size = chipSizePx()
         val step = size + chipGapPx
-        val allLeftFit = trigger.x - chipGapPx - size - step >= 0
+        val allLeftFit = trigger.x - chipGapPx - size - (CHIP_SLOTS - 1) * step >= 0
         if (allLeftFit) return trigger.x - chipGapPx - size - slot * step
         val right = trigger.x + trigger.width + chipGapPx + slot * step
         return right.coerceAtMost((screenWidthPx - size).coerceAtLeast(0))
@@ -440,9 +444,8 @@ class OverlayService : Service() {
         }
         manager.addView(label, lp)
 
-        // 左侧的「切引擎」圆片：固定贴左边、与「分」同一高度。
-        // 单独放左边是因为三个圆片挤在「分」周围会遇到贴边翻边的问题，
-        // 而换引擎是低频操作，固定在边缘更好找也更好按。
+        // 第三个圆片：切引擎。与轮走方/标注**并排**排在同一侧，跟随「分」
+        // 一起移动 —— 三个圆片贴边时同侧翻边，手指不用在两处之间跳。
         val engineBtn = TextView(this).apply {
             textSize = 14f
             gravity = Gravity.CENTER
@@ -459,8 +462,8 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (8 * density).toInt()
-            y = screenHeight / 2
+            x = chipLeftFor(tp, 2)
+            y = chipTopFor(tp)
         }
         manager.addView(engineBtn, ep)
 
@@ -2464,6 +2467,11 @@ class OverlayService : Service() {
                             lp.x = chipLeftFor(params, 1)
                             lp.y = chipTopFor(params)
                             runCatching { labelChip?.let { manager.updateViewLayout(it, lp) } }
+                        }
+                        engineChipParams?.let { ep ->
+                            ep.x = chipLeftFor(params, 2)
+                            ep.y = chipTopFor(params)
+                            runCatching { engineChip?.let { manager.updateViewLayout(it, ep) } }
                         }
                     }
                     return true
