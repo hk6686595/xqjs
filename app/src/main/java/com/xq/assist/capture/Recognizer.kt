@@ -1552,10 +1552,16 @@ object Recognizer {
     /**
      * 轮走方推断。
      *
-     * 静态局面本身不能唯一确定轮走方，按可信度排序：
-     * 1. 手动指定（[forcedSide]）；
-     * 2. 只有一方被将军时，取被将方（规则确定）；
-     * 3. 玩家执子设置；未设置时按截图方向（玩家在下方）。
+     * 静态局面本身不能唯一确定轮走方。**玩家方永远是屏幕下方那一方**
+     * （由 [flipped] 决定），「我执 / 强制轮走方」只在不与画面矛盾时采纳：
+     *
+     * 1. 强制轮走方，且与画面一致 → 直接用；
+     * 2. 只有一方被将军时，取被将方（规则确定，与画面无关）；
+     * 3. 其余情况 → 屏幕下方那一方。
+     *
+     * 为什么矛盾的设置要被忽略：这些设置是持久化值，旧版本写入的 `RED`
+     * 就是 0，极容易长期残留。若让它压过画面，玩家执黑时引擎会去算红方的
+     * 着法，「N 步杀」的胜负方也会说反 —— 用户看到的就是「总是按红方算」。
      */
     fun inferSideToMove(
         board: Board,
@@ -1563,9 +1569,32 @@ object Recognizer {
         playerSide: Int = SIDE_AUTO,
         forcedSide: Int = SIDE_AUTO,
     ): SideGuess {
+        // 玩家方 = 屏幕下方那一方。截图方向是硬事实，「我执 / 强制轮走方」
+        // 都只是持久化设置，可能是旧版本写下的默认值（RED 就是 0，很容易
+        // 被当成"未设置"）。与画面矛盾时按画面算，否则执黑时引擎会去算
+        // 红方的着法，「N 步杀」的胜负方也跟着说反。
+        val screenSide = if (flipped) Pieces.BLACK else Pieces.RED
+        val screenName = if (screenSide == Pieces.RED) "红" else "黑"
+
         if (forcedSide == Pieces.RED || forcedSide == Pieces.BLACK) {
-            val who = if (forcedSide == Pieces.RED) "红" else "黑"
-            return SideGuess(forcedSide, "手动指定${who}方走")
+            if (forcedSide == screenSide) {
+                val who = if (forcedSide == Pieces.RED) "红" else "黑"
+                return SideGuess(forcedSide, "手动指定${who}方走")
+            }
+            // 与画面矛盾：玩家在下方却让别人走，引擎会算对方的棋。
+            return SideGuess(
+                screenSide,
+                "手动轮走方与画面不一致（设的是" +
+                    (if (forcedSide == Pieces.RED) "红" else "黑") +
+                    "），已按画面${screenName}方走",
+            )
+        }
+
+        if (playerSide == Pieces.RED || playerSide == Pieces.BLACK) {
+            if (playerSide != screenSide) {
+                // 我执设置与画面矛盾：同样以画面为准，不再早返回。
+                // 继续往下走将军判断，只是把 reason 交给下面的统一文案。
+            }
         }
 
         val redCheck = Rules.isInCheck(board, Pieces.RED)
@@ -1582,15 +1611,9 @@ object Recognizer {
             return SideGuess(side, "${who}方被将军，只能${who}方走")
         }
 
-        // 玩家 = **屏幕下方那一方**。截图方向是硬事实；「我执」只是一个
-        // 持久化设置，可能是旧版本写下的默认值或误改，一旦与画面矛盾就以
-        // 画面为准 —— 否则执黑时会把红方当成玩家，引擎算的是对方的着法，
-        // 胜负方也跟着说反。
-        val screenSide = if (flipped) Pieces.BLACK else Pieces.RED
+        // 走到这里：没有被将军，也没有与画面一致的强制轮走方 → 玩家方走。
         val conflict = (playerSide == Pieces.RED && screenSide == Pieces.BLACK) ||
             (playerSide == Pieces.BLACK && screenSide == Pieces.RED)
-        val side = screenSide
-        val who = if (side == Pieces.RED) "红" else "黑"
         val source = when {
             conflict -> "截图方向"
             playerSide == Pieces.RED || playerSide == Pieces.BLACK -> "按你的执子设置"
@@ -1598,6 +1621,6 @@ object Recognizer {
             else -> "按截图方向"
         }
         val suffix = if (conflict) "；我执设置与画面不一致，已按画面" else ""
-        return SideGuess(side, "${source}默认${who}方走（玩家在下方）$suffix")
+        return SideGuess(screenSide, "${source}默认${screenName}方走（玩家在下方）$suffix")
     }
 }
