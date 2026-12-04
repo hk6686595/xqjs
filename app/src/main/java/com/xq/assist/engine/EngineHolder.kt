@@ -19,14 +19,24 @@ object EngineHolder {
         val hashMb: Int,
     )
 
-    @Volatile
-    private var engine: AnalysisEngine? = null
+    /**
+     * 引擎实例与它对应的配置，**必须成对出现**。
+     *
+     * 早先这里是两个独立的 @Volatile 字段（engine / config），无锁快路径
+     * 会读到撕裂的组合：拿旧 engine 配新 config 判定「配置没变」，于是把
+     * 一个正在被销毁的实例返回给调用方。实测后果是同一时刻起了 5–7 个
+     * pikafish/newgg 进程，输出流互相串，表现为「引擎进程已退出，
+     * 但过一会儿又能用」。
+     *
+     * 合成一个不可变对象后，读到的一定是某个时刻的完整配对。
+     */
+    private data class Held(val engine: AnalysisEngine, val config: Config)
 
     @Volatile
-    private var config: Config? = null
+    private var held: Held? = null
 
     /** 当前生效的引擎；未创建时返回 null。 */
-    val current: AnalysisEngine? get() = engine
+    val current: AnalysisEngine? get() = held?.engine
 
     fun get(
         context: Context,
@@ -38,18 +48,22 @@ object EngineHolder {
             hashMb = settings.hashMb,
         )
 
-        engine?.let { current ->
-            if (config == desired) return current
-        }
+        // 快路径：一次读到一个完整配对，不会撕裂。
+        held?.let { if (it.config == desired) return it.engine }
 
         synchronized(this) {
-            val existing = engine
-            if (existing != null && config == desired) return existing
-            existing?.close()
+            held?.let { if (it.config == desired) return it.engine }
+            // 先把旧配对接管下来（并立刻让 held 为空），再在锁外关闭它：
+            // close() 可能要等进程退出，不该在持锁期间做。
+            val stale = held
+            held = null
 
             val created = create(context.applicationContext, desired)
-            engine = created
-            config = desired
+            held = Held(created, desired)
+
+            // 旧实例在锁外销毁。上面的 held=null 已经保证并发 get() 不会
+            // 再拿到它，这里晚一点关不会影响别人。
+            if (stale != null) runCatching { stale.engine.close() }
             return created
         }
     }
@@ -120,38 +134,41 @@ object EngineHolder {
         if (!target.isReady()) runCatching { target.warmUp() }
     }
 
-    /** 引擎异常退出后重建。 */
+    /**
+     * 引擎异常退出后重建。
+     *
+     * 只在**确实需要**重建时才有意义：调用方应先确认当前实例已经不可用。
+     * 无脑调用会和并发的 [get] 抢着建新实例，实测会短时间内堆出好几个进程。
+     */
     fun restart(
         context: Context,
         settings: AnalysisSettings = SettingsStore.load(context),
     ): AnalysisEngine {
-        synchronized(this) {
-            // 先把引用摘下来再关：close() 可能要等 2 秒（进程退出），
-            // 期间其它线程若调用 get() 会拿到一个正在关闭的实例。
-            val old = engine
-            engine = null
-            config = null
-            runCatching { old?.close() }
+        val stale = synchronized(this) {
+            val old = held
+            held = null
+            old
         }
+        // 锁外关闭：close() 可能要等进程退出，不能持锁做。
+        if (stale != null) runCatching { stale.engine.close() }
         return get(context, settings)
     }
 
     /**
      * 关闭并清空当前引擎。
      *
-     * **不要在 UI 线程调用**：`PikafishEngine.close()` 内部会 `waitFor(2s)`
-     * 等引擎进程退出，主线程阻塞超过 5 秒就会触发 ANR（系统直接杀应用）。
-     * 悬浮层切引擎已经改成在后台线程调这里。
+     * **不要在 UI 线程调用**：`PikafishEngine.close()` 内部会等引擎进程退出，
+     * 主线程阻塞超过 5 秒就会触发 ANR（系统直接杀应用）。悬浮层切引擎已经
+     * 改成在后台线程调这里。
      *
      * 先把引用摘掉再关，保证并发调用 `get()` 的线程不会拿到正在销毁的实例。
      */
     fun close() {
         val old = synchronized(this) {
-            val e = engine
-            engine = null
-            config = null
+            val e = held
+            held = null
             e
         }
-        runCatching { old?.close() }
+        runCatching { old?.engine?.close() }
     }
 }

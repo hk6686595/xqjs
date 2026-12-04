@@ -175,6 +175,9 @@ class PikafishEngine(
             while (true) {
                 val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
                 if (remainingMs <= 0) {
+                    // 超时先尽量把引擎拉回空闲：发 stop 让它结束当前搜索。
+                    // **不杀进程**——它多半只是算得慢，杀进程再重建会留下
+                    // 一个仍在写输出的旧进程，导致新实例读到串行数据。
                     runCatching { send("stop") }
                     throw IllegalStateException("搜索超时")
                 }

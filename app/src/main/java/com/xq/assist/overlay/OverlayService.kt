@@ -1877,10 +1877,10 @@ class OverlayService : Service() {
                     engine.analyse(result.board, sideGuess.side, settings.movetimeMs, onInfo)
                 } catch (t: Throwable) {
                     if (cancelRequested || token != analysisToken) return@Thread
+                    val reason = t.message.orEmpty()
                     // 「引擎拒绝该局面」是局面本身不合法（识别错子、缺将、
                     // 双方同时被将），重启引擎再算一遍只会白等一次 movetime，
                     // 结果也必然一样。直接把这个原因报给用户更省事。
-                    val reason = t.message.orEmpty()
                     if (reason.contains("拒绝该局面")) {
                         main.post {
                             if (token == analysisToken) {
@@ -1893,7 +1893,17 @@ class OverlayService : Service() {
                         }
                         return@Thread
                     }
-                    Log.w(TAG, "engine failed, restart once", t)
+                    // **超时绝不能重启**。引擎多半只是算得慢，进程仍然活着、
+                    // 仍在往管道里写；这时再起一个新进程，就会出现两个进程
+                    // 抢同一个输出流，老进程的残留行让新实例立刻读到 EOF/串行，
+                    // 表现正是「引擎进程已退出，过一会儿又能用」。
+                    // 实测短时间内因此堆起过 5–7 个 pikafish/newgg 进程。
+                    if (reason.contains("超时") || reason.contains("无响应")) {
+                        Log.w(TAG, "engine slow, keep the process: $reason")
+                        return@Thread
+                    }
+                    // 只有进程确实没了才重建（"已退出" / "未启动"）。
+                    Log.w(TAG, "engine process gone, rebuild once: $reason", t)
                     val fresh = EngineHolder.restart(this, settings)
                     fresh.analyse(result.board, sideGuess.side, settings.movetimeMs, onInfo)
                 }
