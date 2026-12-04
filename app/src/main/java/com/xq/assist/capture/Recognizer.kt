@@ -108,6 +108,25 @@ object Recognizer {
      * 说明这是宽平台的稳定解，不是对数据过拟合。取平台中点。
      */
     private const val FUSE_NN_WEIGHT = 0.55f
+
+    /**
+     * 冲突裁决：MLP 与模板组 top1 不一致时，把 MLP 权重压到这两档。
+     *
+     * 之所以要压：MLP 用旧画风训练，遇到新画风会给出 0.99 级别的错误答案
+     * （实测立体木质「象」→「车」），固定 0.55 足以一票压掉正确的 NCC。
+     * 但不直接压到 0：模板组偶尔也会错，留一点 MLP 权重做平衡。
+     */
+    private const val FUSE_NN_WEIGHT_LOW = 0.22f
+    private const val FUSE_NN_WEIGHT_MIN = 0.10f
+
+    /** 模板组要「够确信」才进入冲突裁决（归一化后的概率）。 */
+    private const val FUSE_CONFLICT_GROUP_MIN = 0.55f
+
+    /** 模板组还要比它对 MLP 答案的概率高这么多倍，才算真的冲突而非摇摆。 */
+    private const val FUSE_CONFLICT_RATIO = 2.0f
+
+    /** 模板组对 MLP 答案的概率低于自己答案的这个比例时，判为「决定性」。 */
+    private const val FUSE_CONFLICT_DECISIVE = 0.35f
     private const val FUSE_NCC_TEMP = 0.06f
     private const val FUSE_OCR_TEMP = 0.06f
 
@@ -226,13 +245,26 @@ object Recognizer {
                     if (previous != null && previousSignature != null &&
                         signatureClose(signature, previousSignature)
                     ) {
-                        val reused = CellGuess(
-                            x, y, previous.piece, previous.confidence,
-                            previous.runnerUp, previous.alignmentConfidence, previous.warm,
-                        )
-                        cells.add(reused)
-                        if (reused.piece != Pieces.EMPTY) board.set(x, y, reused.piece)
-                        continue
+                        // 复用前必须用**当前帧**重新判空，不能只信上一帧的结论。
+                        //
+                        // 空格的指纹极其稳定（棋盘木纹不动），一旦某一帧把空点
+                        // 误判成棋子，后续每一帧都会「指纹相同 → 原样复用」，
+                        // 错误就被永久固化。实测出现过 (0,0)/(8,0) 这类空角
+                        // 一直带着「车 0.50」的情况，还把这些暖色木纹喂给
+                        // sideSplit，把红黑分界一起拉偏。
+                        val stillEmpty = sample.darkRatio < emptyDarkRatioMax ||
+                            (minDiskRatio > 0f && sample.diskRatio < minDiskRatio)
+                        if (previous.piece == Pieces.EMPTY || !stillEmpty) {
+                            val reused = CellGuess(
+                                x, y, previous.piece, previous.confidence,
+                                previous.runnerUp, previous.alignmentConfidence, previous.warm,
+                            )
+                            cells.add(reused)
+                            if (reused.piece != Pieces.EMPTY) board.set(x, y, reused.piece)
+                            continue
+                        }
+                        // 上一帧说「有子」但这一帧明明是空的：不复用，走下面的
+                        // 常规判空流程，把幽灵子清掉。
                     }
                 }
 
@@ -1113,6 +1145,43 @@ object Recognizer {
      *
      * 返回的兵种是 1..7（红色基准），阵营仍由调用方按字色决定。
      */
+    /**
+     * 根据「MLP 与 NCC+OCR 是否冲突、以及模板组有多确信」决定 MLP 权重。
+     *
+     * 背景：MLP 是在旧画风的截图上训的。换画风后它仍会给出 0.99 级别的
+     * 高概率，但答案可能是错的（实测立体木质棋子的「象」被认成「车」）。
+     * 固定 0.55 权重等于让一个分布外模型的确定性压过像素级模板匹配。
+     *
+     * 因此加一层**冲突裁决**：
+     * - 两边 top1 一致 → 权重不变，MLP 照常贡献 [FUSE_NN_WEIGHT]；
+     * - 冲突且模板组明显更确信 → 把 MLP 权重压低，让模板匹配说了算；
+     * - 冲突但模板组也没把握 → 权重不变，维持原来的平衡。
+     *
+     * 只影响**冲突**的格子。正常识别（两边一致）行为完全不变，
+     * 所以既有的准确率不会被这次改动拖累。
+     */
+    private fun adaptiveNnWeight(nnVec: FloatArray, groupVec: FloatArray): Float {
+        var nnTop = 0
+        var groupTop = 0
+        for (i in nnVec.indices) {
+            if (nnVec[i] > nnVec[nnTop]) nnTop = i
+            if (groupVec[i] > groupVec[groupTop]) groupTop = i
+        }
+        if (nnTop == groupTop) return FUSE_NN_WEIGHT
+
+        val groupBest = groupVec[groupTop]
+        val groupOnNnPick = groupVec[nnTop]
+        val groupConfident = groupBest >= FUSE_CONFLICT_GROUP_MIN &&
+            groupBest >= groupOnNnPick * FUSE_CONFLICT_RATIO
+        if (!groupConfident) return FUSE_NN_WEIGHT
+
+        // 模板组很确信而 MLP 选的是别人。MLP 的绝对概率没有参考价值
+        // （分布外时它一样给 0.99），所以这里按模板组的把握程度分两档，
+        // 而不是拿 MLP 的 softmax 差做判据。
+        val decisive = groupOnNnPick < groupBest * FUSE_CONFLICT_DECISIVE
+        return if (decisive) FUSE_NN_WEIGHT_MIN else FUSE_NN_WEIGHT_LOW
+    }
+
     private fun fuseDistributions(
         nn: PieceNet.Probabilities,
         nccScores: Map<Int, Float>,
@@ -1161,11 +1230,28 @@ object Recognizer {
         }
 
         if (!hasNn && merged == null) return null
+
+        // MLP 权重按「它和 NCC 是否冲突且 NCC 有多确信」动态收缩。
+        //
+        // MLP 是用**旧画风**截图训练的。碰到没见过的画风（例如立体木质棋子）
+        // 它会输出近乎确定性的错误答案：实测某一帧的两个「象」被 MLP 判成
+        // 「车」且概率 0.991/0.992，而同一格的 NCC 明确给出 be=0.900 vs br=0.588。
+        // 固定 0.55 的权重会让 MLP 一票压掉正确的 NCC。
+        //
+        // 判据只针对「冲突 + NCC 高确信」这一种情况：
+        // - NCC 与 MLP 一致时不动权重（正常局面 MLP 仍然贡献 55%）；
+        // - NCC 不确信时也不动，因为那时确实该听 MLP 的。
+        val nnWeight = if (merged != null && hasNn) {
+            adaptiveNnWeight(nnVec, merged)
+        } else {
+            FUSE_NN_WEIGHT
+        }
+
         val combined: FloatArray = when {
             merged == null -> nnVec
             !hasNn -> merged
             else -> FloatArray(FUSE_CLASSES.size) {
-                FUSE_NN_WEIGHT * nnVec[it] + (1f - FUSE_NN_WEIGHT) * merged[it]
+                nnWeight * nnVec[it] + (1f - nnWeight) * merged[it]
             }
         }
 
@@ -1249,6 +1335,11 @@ object Recognizer {
             if (redY > blackY) return false
             if (redY < blackY) return true
         }
+
+        // 只有一个将/帅时也不能直接按「是否在下半区」判断：残局里帅可能被
+        // 认成别的子，那个孤零零的「将」在哪一行并不足以说明整盘朝向。
+        // 只要还有第二种独立证据（两王相对位置）就优先用，否则继续往下走
+        // 投票，让「上半场红子多」这种整体证据也参与判断。
 
         var topRed = 0
         var topBlack = 0
