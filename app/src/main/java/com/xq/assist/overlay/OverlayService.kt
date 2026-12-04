@@ -1101,12 +1101,17 @@ class OverlayService : Service() {
     }
 
     /**
-     * 自动分析里的「我方」：**棋盘下方那一方**。
+     * 「玩家视角」= **屏幕下方那一方**。
      *
-     * 与旧项目一致：不复用「我执」设置，避免设置与真实方向不一致时在对方
-     * 回合误出招。画面被翻成「红在上」说明玩家执黑，此时我方是黑。
+     * 这条规则只认画面方向，不读「我执」设置。原因有两个：
+     * - 用户实际就是按屏幕下方的棋子走，视角跟着画面走永远不会错；
+     * - 「我执」是个持久化设置，一旦是旧版本写下的值（例如 RED=0），
+     *   评分与「N 步杀」就会永久按红方算 —— 玩家执黑时显示的胜负方正好反了，
+     *   而且与本卡片上「黑方视角」的文案自相矛盾。
+     *
+     * 画面被翻成「红在上」说明玩家执黑，此时玩家方是黑。
      */
-    private fun livePlayerSide(recognition: Recognition): Int =
+    private fun bottomSide(recognition: Recognition): Int =
         if (recognition.flipped) Pieces.BLACK else Pieces.RED
 
     /**
@@ -1118,7 +1123,7 @@ class OverlayService : Service() {
         if (!settings.liveLabels || !settings.autoAnalyze) return
         if (livePaused) return
         if (busy || editing || !isShowing || !overlayVisible) return
-        val perspective = livePlayerSide(recognition)
+        val perspective = bottomSide(recognition)
         // 只在「轮到我方（棋盘下方）」时出招；对方回合一律不给提示。
         if (recognition.sideToMove != perspective) return
         if (Fen.playableReason(recognition.board) != null) return
@@ -1735,7 +1740,7 @@ class OverlayService : Service() {
                     return@Thread
                 }
 
-                val perspective = playerSide(result)
+                val perspective = bottomSide(result)
                 main.post {
                     if (token == analysisToken) {
                         hintView?.update(
@@ -1868,12 +1873,15 @@ class OverlayService : Service() {
         toast("已取消分析")
     }
 
-    private fun playerSide(recognition: Recognition): Int = when (settings.playerSide) {
-        Pieces.RED, Pieces.BLACK -> settings.playerSide
-        else -> if (recognition.flipped) Pieces.BLACK else Pieces.RED
-    }
-
-    /** 评分统一成「玩家方视角」：正分=对玩家有利。 */
+    /**
+     * 评分 / 「N 步杀」统一成**屏幕下方那一方**的视角：正分 = 对玩家有利。
+     *
+     * UCI 的 `score` 永远是「轮走方」视角，所以这里必须先换算到玩家方，
+     * 否则执黑时输赢会整个说反。
+     *
+     * @param sideToMove 局面轮走方（引擎的评估基准）
+     * @param perspective 玩家方，必须来自 [bottomSide]
+     */
     private fun scoreText(
         scoreCp: Int?,
         mateIn: Int?,

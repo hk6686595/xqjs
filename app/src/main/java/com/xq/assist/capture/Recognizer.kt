@@ -1582,19 +1582,22 @@ object Recognizer {
             return SideGuess(side, "${who}方被将军，只能${who}方走")
         }
 
-        val side = when (playerSide) {
-            Pieces.RED, Pieces.BLACK -> playerSide
-            else -> if (flipped) Pieces.BLACK else Pieces.RED
-        }
+        // 玩家 = **屏幕下方那一方**。截图方向是硬事实；「我执」只是一个
+        // 持久化设置，可能是旧版本写下的默认值或误改，一旦与画面矛盾就以
+        // 画面为准 —— 否则执黑时会把红方当成玩家，引擎算的是对方的着法，
+        // 胜负方也跟着说反。
+        val screenSide = if (flipped) Pieces.BLACK else Pieces.RED
+        val conflict = (playerSide == Pieces.RED && screenSide == Pieces.BLACK) ||
+            (playerSide == Pieces.BLACK && screenSide == Pieces.RED)
+        val side = screenSide
         val who = if (side == Pieces.RED) "红" else "黑"
-        val conflict = (playerSide == Pieces.RED && flipped) ||
-            (playerSide == Pieces.BLACK && !flipped)
         val source = when {
+            conflict -> "截图方向"
             playerSide == Pieces.RED || playerSide == Pieces.BLACK -> "按你的执子设置"
             flipped -> "按截图方向（黑方视角）"
             else -> "按截图方向"
         }
-        val suffix = if (conflict) "；截图方向与设置不一致，已按设置" else ""
+        val suffix = if (conflict) "；我执设置与画面不一致，已按画面" else ""
         return SideGuess(side, "${source}默认${who}方走（玩家在下方）$suffix")
     }
 }
