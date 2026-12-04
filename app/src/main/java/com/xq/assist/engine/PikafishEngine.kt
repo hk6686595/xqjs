@@ -188,10 +188,16 @@ class PikafishEngine(
                     loggedLines++
                 }
                 if (Uci.isCriticalError(line)) {
-                    kill()
+                    // 局面非法（识别错子、缺将、双方被将…）只是**这一次**搜索
+                    // 不做，不能杀进程。早期实现直接 kill()，于是下一手分析就
+                    // 报「引擎进程已退出」，用户在下棋过程中会突然失去引擎。
+                    // 这里发一次 stop 收尾、丢弃本次结果，进程留着继续用。
+                    runCatching { send("stop") }
                     throw IllegalStateException("引擎拒绝该局面：$line")
                 }
                 if (Uci.isMissingNetwork(line)) {
+                    // 权重缺失是**启动期**的永久性故障，进程也确实会自行退出，
+                    // 这时杀进程是对的。
                     kill()
                     throw IllegalStateException("引擎未加载权重：$line")
                 }
@@ -250,6 +256,12 @@ class PikafishEngine(
         process = null
         writer = null
         reader = null
+        // 必须一起清空输出队列。
+        //
+        // 旧 reader 在进程死亡时会把哨兵 EXIT 塞进队列；如果这里不清，
+        // 下一次 analyse 的 drain() 会立刻读到它并抛「引擎进程已退出」——
+        // 尽管新进程刚刚启动。用户看到的就是「引擎刚重建又报退出」。
+        lines.clear()
     }
 
     private fun send(command: String) {

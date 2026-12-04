@@ -37,6 +37,7 @@ import com.xq.assist.core.Pieces
 import com.xq.assist.core.Rules
 import com.xq.assist.engine.AnalysisSettings
 import com.xq.assist.engine.EngineHolder
+import com.xq.assist.engine.EngineKind
 import com.xq.assist.engine.EngineOutcome
 import com.xq.assist.engine.EngineProgress
 import com.xq.assist.engine.SettingsStore
@@ -127,6 +128,16 @@ class OverlayService : Service() {
      */
     private var labelChip: TextView? = null
     private var labelChipParams: WindowManager.LayoutParams? = null
+
+    /**
+     * 左侧的「切引擎」圆片。
+     *
+     * 固定在屏幕左边缘、与「分」同一高度，**不跟随拖动**：它的作用是快速
+     * 换一个引擎重算，位置飘来飘去反而更难按。三个引擎按 皮卡鱼 → 佳佳 →
+     * 象眼 循环，每次切换都会重建引擎实例（线程/Hash 也随之生效）。
+     */
+    private var engineChip: TextView? = null
+    private var engineChipParams: WindowManager.LayoutParams? = null
 
     @Volatile
     private var detector: YoloDetector? = null
@@ -308,6 +319,8 @@ class OverlayService : Service() {
                     hintView?.invalidate()
                     sideChip?.text = sideChipText(settings.forcedSideToMove)
                     labelChip?.let { applyLabelChipLook(it, settings.showCellLabels) }
+                    // 主界面也能切引擎，这里同步圆片文案，避免两处显示不一致。
+                    engineChip?.let { applyEngineChipLook(it) }
                     // 实时标注/自动分析可能刚被打开或关掉，这里按最新设置起停。
                     restartLiveIfNeeded()
                 }
@@ -427,6 +440,30 @@ class OverlayService : Service() {
         }
         manager.addView(label, lp)
 
+        // 左侧的「切引擎」圆片：固定贴左边、与「分」同一高度。
+        // 单独放左边是因为三个圆片挤在「分」周围会遇到贴边翻边的问题，
+        // 而换引擎是低频操作，固定在边缘更好找也更好按。
+        val engineBtn = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setOnClickListener { cycleEngine() }
+            applyEngineChipLook(this)
+        }
+        val ep = WindowManager.LayoutParams(
+            chipSize, chipSize,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (8 * density).toInt()
+            y = screenHeight / 2
+        }
+        manager.addView(engineBtn, ep)
+
         hintView = hint
         hintParams = hp
         trigger = button
@@ -435,6 +472,8 @@ class OverlayService : Service() {
         sideChipParams = cp
         labelChip = label
         labelChipParams = lp
+        engineChip = engineBtn
+        engineChipParams = ep
         isShowing = true
         overlayAttached = true
         overlayVisible = true
@@ -472,6 +511,7 @@ class OverlayService : Service() {
             trigger?.let { runCatching { manager.removeView(it) } }
             sideChip?.let { runCatching { manager.removeView(it) } }
             labelChip?.let { runCatching { manager.removeView(it) } }
+            engineChip?.let { runCatching { manager.removeView(it) } }
         }
         hintView = null
         trigger = null
@@ -481,6 +521,8 @@ class OverlayService : Service() {
         sideChipParams = null
         labelChip = null
         labelChipParams = null
+        engineChip = null
+        engineChipParams = null
         isShowing = false
         overlayAttached = false
         overlayVisible = true
@@ -634,6 +676,11 @@ class OverlayService : Service() {
             val lp = labelChipParams
             if (lp != null) runCatching { manager.addView(l, lp) }
         }
+        val ec = engineChip
+        if (ec != null && ec.parent == null && !ec.isAttachedToWindow) {
+            val ep = engineChipParams
+            if (ep != null) runCatching { manager.addView(ec, ep) }
+        }
         overlayAttached = ok
         if (ok) {
             applyOverlayVisibility()
@@ -662,6 +709,8 @@ class OverlayService : Service() {
         trigger?.visibility = v
         sideChip?.visibility = v
         labelChip?.visibility = v
+        // 引擎圆片同样跟着收起：游戏切到后台时留一个孤零零的圆片没有意义。
+        engineChip?.visibility = v
     }
 
     private fun reattachAfterCapture(
@@ -681,6 +730,11 @@ class OverlayService : Service() {
         if (t != null && tp != null) runCatching { manager.addView(t, tp) }
         if (c != null && cp != null) runCatching { manager.addView(c, cp) }
         if (lc != null && lp != null) runCatching { manager.addView(lc, lp) }
+        // 引擎圆片是临时摘掉的（抓干净帧），这里按字段挂回，不额外传参。
+        val ec = engineChip
+        if (ec != null && ec.parent == null && !ec.isAttachedToWindow) {
+            engineChipParams?.let { runCatching { manager.addView(ec, it) } }
+        }
         // 抓帧时摘过窗口，这里挂回去要同步状态，否则前台联动会以为还没挂。
         // addView 失败时 runCatching 会静默，因此按「视图已挂载」这一事实
         // 判断，而不是只看参数是否非空。
@@ -1169,7 +1223,14 @@ class OverlayService : Service() {
                     null,
                 )
             } catch (t: Throwable) {
-                autoError = t.message ?: t.javaClass.simpleName
+                // 局面非法时引擎会拒绝搜索。这不是引擎坏了，也不该重启引擎
+                // （反而是白等一次 movetime），直接说明原因更有用。
+                val msg = t.message.orEmpty()
+                autoError = if (msg.contains("拒绝该局面")) {
+                    "当前局面不合法，已跳过（识别可能有误）"
+                } else {
+                    msg.ifBlank { t.javaClass.simpleName }
+                }
                 if (token == autoAnalysisToken) Log.w(TAG, "auto analyse failed", t)
                 null
             }
@@ -1394,6 +1455,8 @@ class OverlayService : Service() {
             if (removedTrigger != null) runCatching { manager.removeView(removedTrigger) }
             if (removedChip != null) runCatching { manager.removeView(removedChip) }
             if (removedLabel != null) runCatching { manager.removeView(removedLabel) }
+            // 引擎圆片贴在屏幕左边缘，会压住棋盘左侧那几列，抓帧前必须一起摘掉。
+            engineChip?.let { runCatching { manager.removeView(it) } }
         }
         // 悬浮层已从合成里摘掉：这一帧是干净的，跟随可以恢复占位对比。
         overlayExtra = false
@@ -1761,6 +1824,22 @@ class OverlayService : Service() {
                     engine.analyse(result.board, sideGuess.side, settings.movetimeMs, onInfo)
                 } catch (t: Throwable) {
                     if (cancelRequested || token != analysisToken) return@Thread
+                    // 「引擎拒绝该局面」是局面本身不合法（识别错子、缺将、
+                    // 双方同时被将），重启引擎再算一遍只会白等一次 movetime，
+                    // 结果也必然一样。直接把这个原因报给用户更省事。
+                    val reason = t.message.orEmpty()
+                    if (reason.contains("拒绝该局面")) {
+                        main.post {
+                            if (token == analysisToken) {
+                                hintView?.update(
+                                    lastCalibration ?: Calibration(0f, 1f, 0f, 1f),
+                                    result.flipped, null, emptyList(), "",
+                                    "当前局面不合法，引擎已跳过（识别可能有误）",
+                                )
+                            }
+                        }
+                        return@Thread
+                    }
                     Log.w(TAG, "engine failed, restart once", t)
                     val fresh = EngineHolder.restart(this, settings)
                     fresh.analyse(result.board, sideGuess.side, settings.movetimeMs, onInfo)
@@ -2009,6 +2088,61 @@ class OverlayService : Service() {
 
     private fun labelChipColor(on: Boolean): Int =
         if (on) Color.argb(200, 70, 96, 100) else Color.argb(180, 52, 56, 54)
+
+    /**
+     * 悬浮层上直接切换引擎：皮卡鱼 → 佳佳 → 象眼 循环。
+     *
+     * 为什么需要它：三个引擎的取舍完全不同（棋力 / 不必下权重 / 零启动延迟），
+     * 用户经常要「先用快的看个大概，再换强的细算」。为此切回主界面会中断对局，
+     * 所以在屏幕左侧固定放一个圆片。
+     *
+     * 切换后**立刻重建引擎实例**（[EngineHolder.get] 按 kind 判定配置变化），
+     * 并顺手做一次预热；正在跑的分析先取消，否则旧引擎的结果会算到新配置上。
+     */
+    private fun cycleEngine() {
+        val latest = SettingsStore.load(this)
+        val next = EngineKind.cycle(latest.engineKind)
+        settings = latest.copy(engineKind = next)
+
+        // 引擎不可用时不能悄悄切过去：皮卡鱼缺权重、佳佳缺二进制都会直接失败。
+        val reason = EngineHolder.unavailableReason(this, next)
+        if (reason != null) {
+            // 配置照常保存，这样主界面能看出用户选了什么；但明确告知不可用。
+            SettingsStore.save(this, settings)
+            applyEngineChipLook(engineChip ?: return)
+            toast("${next.label}不可用：$reason")
+            return
+        }
+
+        SettingsStore.save(this, settings)
+        cancelAutoAnalysis()
+        // close() 内部会关掉当前实例；下次 get() 按新 kind 重建。
+        EngineHolder.close()
+        applyEngineChipLook(engineChip ?: return)
+        toast("引擎：${next.label}")
+        // 预热放到后台，避免阻塞 UI（皮卡鱼要加载 48MB NNUE）。
+        Thread {
+            runCatching { EngineHolder.warmUp(this, settings) }
+                .onFailure { Log.w(TAG, "warm up ${next.key} failed", it) }
+        }.start()
+    }
+
+    /** 圆片文案：单字，和旁边的「注/隐」「红/黑/自」保持一致的视觉语言。 */
+    private fun engineChipText(kind: EngineKind): String = when (kind) {
+        EngineKind.PIKAFISH -> "鱼"
+        EngineKind.NEWGG -> "佳"
+        EngineKind.ELEEYE -> "象"
+    }
+
+    /** 不可用的引擎用灰底，不用点开就知道它当前用不了。 */
+    private fun applyEngineChipLook(chip: TextView) {
+        val kind = settings.engineKind
+        val unavailable = EngineHolder.unavailableReason(this, kind) != null
+        chip.text = engineChipText(kind)
+        chip.setBackgroundColor(
+            if (unavailable) Color.argb(180, 52, 56, 54) else Color.argb(200, 76, 122, 107),
+        )
+    }
 
     private fun applyLabelChipLook(chip: TextView, on: Boolean) {
         chip.text = labelChipText(on)
