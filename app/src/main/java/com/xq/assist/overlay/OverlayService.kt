@@ -150,11 +150,10 @@ class OverlayService : Service() {
     private var labelChipParams: WindowManager.LayoutParams? = null
 
     /**
-     * 左侧的「切引擎」圆片。
+     * 「切引擎」圆片。
      *
-     * 固定在屏幕左边缘、与「分」同一高度，**不跟随拖动**：它的作用是快速
-     * 换一个引擎重算，位置飘来飘去反而更难按。三个引擎按 皮卡鱼 → 佳佳 →
-     * 象眼 循环，每次切换都会重建引擎实例（线程/Hash 也随之生效）。
+     * 与轮走方/标注并排，跟着「分」一起移动。两个引擎按 皮卡鱼 ↔ 象眼
+     * 循环，每次切换都会重建引擎实例（线程/Hash 也随之生效）。
      */
     private var engineChip: TextView? = null
     private var engineChipParams: WindowManager.LayoutParams? = null
@@ -1468,15 +1467,13 @@ class OverlayService : Service() {
             toast("请先在主界面「定标」")
             return
         }
-        // 按引擎分别检查可用性：象眼不需要权重；佳佳只有 arm64 版本，
-        // 模拟器（x86_64）上文件不存在，必须提前拒绝而不是让引擎启动失败。
+        // 按引擎分别检查可用性：象眼走 JNI（原生库没加载就是 ABI 不支持），
+        // 皮卡鱼要二进制 + NNUE 权重，必须提前拒绝而不是让引擎启动失败。
         if (!EngineHolder.isAvailable(this, settings.engineKind)) {
             toast(
                 when {
-                    settings.engineKind.needsNnue -> warmUpError ?: "请先在主界面「下载权重」"
                     settings.engineKind.key == "eleeye" -> "象眼原生库加载失败（ABI 不支持）"
-                    else -> "「${settings.engineKind.label}」在当前设备不可用" +
-                        "（仅提供 arm64 版本，模拟器请用象眼）"
+                    else -> warmUpError ?: "请先在主界面「下载权重」"
                 },
             )
             return
@@ -1897,7 +1894,7 @@ class OverlayService : Service() {
                     // 仍在往管道里写；这时再起一个新进程，就会出现两个进程
                     // 抢同一个输出流，老进程的残留行让新实例立刻读到 EOF/串行，
                     // 表现正是「引擎进程已退出，过一会儿又能用」。
-                    // 实测短时间内因此堆起过 5–7 个 pikafish/newgg 进程。
+                    // 实测短时间内因此堆起过 5–7 个引擎进程。
                     if (reason.contains("超时") || reason.contains("无响应")) {
                         Log.w(TAG, "engine slow, keep the process: $reason")
                         return@Thread
@@ -2153,11 +2150,11 @@ class OverlayService : Service() {
         if (on) Color.rgb(70, 96, 100) else Color.rgb(52, 56, 54)
 
     /**
-     * 悬浮层上直接切换引擎：皮卡鱼 → 佳佳 → 象眼 循环。
+     * 悬浮层上直接切换引擎：皮卡鱼 ↔ 象眼 循环。
      *
-     * 为什么需要它：三个引擎的取舍完全不同（棋力 / 不必下权重 / 零启动延迟），
-     * 用户经常要「先用快的看个大概，再换强的细算」。为此切回主界面会中断对局，
-     * 所以在屏幕左侧固定放一个圆片。
+     * 为什么需要它：两个引擎的取舍完全不同（最强棋力 / 零启动延迟且不必
+     * 下权重），用户经常要「先用快的看个大概，再换强的细算」。为此切回
+     * 主界面会中断对局，所以在「分」旁边放一个圆片。
      *
      * 切换后**立刻重建引擎实例**（[EngineHolder.get] 按 kind 判定配置变化），
      * 并顺手做一次预热；正在跑的分析先取消，否则旧引擎的结果会算到新配置上。
@@ -2167,7 +2164,7 @@ class OverlayService : Service() {
         val next = EngineKind.cycle(latest.engineKind)
         settings = latest.copy(engineKind = next)
 
-        // 引擎不可用时不能悄悄切过去：皮卡鱼缺权重、佳佳缺二进制都会直接失败。
+        // 引擎不可用时不能悄悄切过去：皮卡鱼缺权重会直接失败。
         val reason = EngineHolder.unavailableReason(this, next)
         if (reason != null) {
             // 配置照常保存，这样主界面能看出用户选了什么；但明确告知不可用。
@@ -2192,7 +2189,7 @@ class OverlayService : Service() {
         Thread {
             runCatching { EngineHolder.close() }
                 .onFailure { Log.w(TAG, "close ${latest.engineKind.key} failed", it) }
-            // 重建 + 预热同样在后台：皮卡鱼要加载 48MB NNUE，佳佳要起进程。
+            // 重建 + 预热同样在后台：皮卡鱼要加载 48MB NNUE。
             runCatching {
                 EngineHolder.warmUp(this, settings)
             }.onFailure { Log.w(TAG, "warm up ${next.key} failed", it) }
@@ -2202,7 +2199,6 @@ class OverlayService : Service() {
     /** 圆片文案：单字，和旁边的「注/隐」「红/黑/自」保持一致的视觉语言。 */
     private fun engineChipText(kind: EngineKind): String = when (kind) {
         EngineKind.PIKAFISH -> "鱼"
-        EngineKind.NEWGG -> "佳"
         EngineKind.ELEEYE -> "象"
     }
 

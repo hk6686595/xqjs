@@ -404,8 +404,8 @@ class MainActivity : Activity() {
         val engineReady = EngineHolder.isAvailable(this, settings.engineKind)
         engineNote.text = when {
             engineReady -> "皮卡鱼棋力最强但启动慢；象眼零启动延迟"
-            settings.engineKind.needsNnue -> "缺少 NNUE 权重，点下方「皮卡鱼权重」下载"
-            else -> "该引擎在当前设备不可用（只有 arm64 版本，模拟器请用象眼）"
+            settings.engineKind.key == "eleeye" -> "象眼原生库不可用（ABI 不支持）"
+            else -> "缺少 NNUE 权重，点下方「皮卡鱼权重」下载"
         }
         engineNote.setTextColor(if (engineReady) Palette.INK_FAINT else Palette.WARN)
 
@@ -562,14 +562,13 @@ class MainActivity : Activity() {
     }
 
     private fun engineSelfTest() {
-        // 可用性按引擎区分：象眼/佳佳不需要 NNUE 权重。
+        // 可用性按引擎区分：象眼不需要 NNUE 权重，皮卡鱼必须有。
         if (!EngineHolder.isAvailable(this, settings.engineKind)) {
             status.text = when {
-                settings.engineKind.needsNnue ->
-                    "缺少 NNUE 权重，请先下载（或把引擎切到佳佳/象眼）"
+                settings.engineKind.key == "eleeye" ->
+                    "象眼原生库不可用（ABI 不支持）"
                 else ->
-                    "「${settings.engineKind.label}」在当前设备不可用" +
-                        "（仅提供 arm64 版本，模拟器请用象眼）"
+                    "缺少 NNUE 权重，请先下载（或把引擎切到象眼）"
             }
             return
         }

@@ -10,8 +10,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * 引擎单例的并发重建语义。
  *
  * 现场故障（2026-12-04 真机）：打了几盘后出现「引擎进程已退出」，
- * 但过一会儿又能继续分析。日志显示问题发生时 5 秒内起了 5–7 个
- * pikafish/newgg 进程，输出流互相串。
+ * 但过一会儿又能继续分析。日志显示问题发生时 5 秒内起了 5–7 个引擎进程，
+ * 输出流互相串。
  *
  * 根因是 EngineHolder 用两个独立的 @Volatile 字段（engine / config）保存
  * 「实例」与「它对应的配置」。无锁快路径可能读到撕裂的组合：旧 engine 配

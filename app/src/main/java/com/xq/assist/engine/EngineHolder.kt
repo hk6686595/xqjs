@@ -6,7 +6,7 @@ import java.io.File
 /**
  * 引擎单例：按用户选中的引擎返回对应实现，并复用实例。
  *
- * - 皮卡鱼 / 佳佳：避免每次分析都重新起进程；
+ * - 皮卡鱼：避免每次分析都重新起进程；
  * - 象眼：JNI 全局状态本来就只有一份，进程内天然复用。
  *
  * 切换引擎或线程/Hash 变化时自动重建。
@@ -25,7 +25,7 @@ object EngineHolder {
      * 早先这里是两个独立的 @Volatile 字段（engine / config），无锁快路径
      * 会读到撕裂的组合：拿旧 engine 配新 config 判定「配置没变」，于是把
      * 一个正在被销毁的实例返回给调用方。实测后果是同一时刻起了 5–7 个
-     * pikafish/newgg 进程，输出流互相串，表现为「引擎进程已退出，
+     * 引擎进程，输出流互相串，表现为「引擎进程已退出，
      * 但过一会儿又能用」。
      *
      * 合成一个不可变对象后，读到的一定是某个时刻的完整配对。
@@ -70,15 +70,16 @@ object EngineHolder {
 
     private fun create(app: Context, desired: Config): AnalysisEngine {
         val kind = desired.kind
-        // JNI 引擎没有二进制文件；UCI 引擎必须能在 nativeLibraryDir 找到。
+        // 象眼走 JNI，没有二进制文件；皮卡鱼是 UCI 进程，必须能在
+        // nativeLibraryDir 找到可执行文件。
         if (kind.binaryName == null) return EleeyeAdapter()
 
         val binary = File(app.applicationInfo.nativeLibraryDir, kind.binaryName)
         return PikafishAdapter(
             engine = PikafishEngine(
                 binary = binary,
-                // 佳佳没有 NNUE；传 null 会跳过 EvalFile 与权重校验。
-                nnue = if (kind.needsNnue) NnueAssets.nnueFile(app) else null,
+                // 目前只剩皮卡鱼一个 UCI 引擎，且它必须带 NNUE。
+                nnue = NnueAssets.nnueFile(app),
                 threads = desired.threads,
                 hashMb = desired.hashMb,
                 tag = kind.key,
@@ -87,12 +88,7 @@ object EngineHolder {
         )
     }
 
-    /**
-     * 某个引擎在当前设备上是否可用。
-     *
-     * 佳佳只随包提供 arm64 版本（参考项目也没构建 x86_64），所以模拟器上
-     * 文件存在但 ABI 不对，必须实际检查文件是否存在来判断。
-     */
+    /** 某个引擎在当前设备上是否可用。 */
     fun isAvailable(context: Context, kind: EngineKind): Boolean =
         unavailableReason(context, kind) == null
 
@@ -116,7 +112,7 @@ object EngineHolder {
             return "缺少「${kind.label}」引擎文件（${kind.binaryName}）" +
                 "—— 打包时未放入 jniLibs，重新下载权重无法解决"
         }
-        if (kind.needsNnue && !NnueAssets.isReady(context)) {
+        if (!NnueAssets.isReady(context)) {
             val f = NnueAssets.nnueFile(context)
             return if (f.isFile) {
                 "NNUE 权重文件不完整（${f.length()} 字节，应 >10MB）：${f.absolutePath}"

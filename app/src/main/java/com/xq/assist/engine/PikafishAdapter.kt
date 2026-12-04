@@ -6,10 +6,7 @@ import com.xq.assist.core.Iccs
 import com.xq.assist.core.Move
 
 /**
- * 通用 UCI 引擎适配器（皮卡鱼 / 佳佳共用）。
- *
- * 两者除「有没有 NNUE 权重」之外行为一致，所以不拆成两个类：
- * 权重由 [PikafishEngine] 的 nnue 参数决定，这里只需要一个显示名。
+ * UCI 引擎适配器（皮卡鱼）。
  */
 class PikafishAdapter(
     private val engine: PikafishEngine,
