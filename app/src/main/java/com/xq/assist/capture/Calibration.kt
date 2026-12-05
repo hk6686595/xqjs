@@ -164,6 +164,17 @@ data class Calibration(
     fun withGame(source: GameSource): Calibration =
         if (gameKey == source.key) this else copy(gameKey = source.key)
 
+    /**
+     * 去重用的指纹：把四条边按千分位取整。
+     *
+     * 同一页面反复微调的差异在千分位以内，取整后完全一致；不同页面差几十
+     * 像素（千分位差 30+），不会被误合并。
+     */
+    fun fingerprint(): String = "$gameKey|" +
+        "${Math.round(left * 1000f)}|${Math.round(right * 1000f)}|" +
+        "${Math.round(top * 1000f)}|${Math.round(bottom * 1000f)}|" +
+        "${imageWidth}x${imageHeight}"
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("left", left.toDouble())
         put("right", right.toDouble())

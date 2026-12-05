@@ -236,7 +236,7 @@ class MainActivity : Activity() {
         card.addView(Design.divider(this))
 
         val calibrationRow = Design.row(
-            this, "校准棋盘", null, "定标可以按游戏各存一份",
+            this, "校准棋盘", null, "对局/测评/残局页各标一份，识别时自动择优",
             onClick = { openSetup() },
         )
         calibrationValue = calibrationRow.valueView
@@ -364,9 +364,8 @@ class MainActivity : Activity() {
         syncingSwitch = false
 
         val calStore = CalibrationStore(this)
-        // 顺手合并历史遗留的近似重复定标：以前容差只有 0.4%，在同一页面上
-        // 反复微调会留下好几份差十几像素的定标，分析时逐份择优会在它们之间
-        // 来回跳，标注网格跟着抖。这里只在真的合并了才写盘。
+        // 顺手整理历史数据：同一页面上反复微调留下的近似重复会合并掉，
+        // 每个游戏最多留 6 份。只在真的改动了才写盘。
         calStore.compact()
         val calibrations = calStore.loadForGame(settings.gameSource)
         calibrationValue.text = if (calibrations.isEmpty()) "未定标" else "${calibrations.size} 份"

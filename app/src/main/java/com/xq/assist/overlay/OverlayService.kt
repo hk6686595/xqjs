@@ -99,6 +99,19 @@ class OverlayService : Service() {
         private const val LIVE_RECOVER_SCORE = 0.75f
 
         /**
+         * 多份定标择优时的「够用就停」阈值。
+         *
+         * 满盘 32 子，认到 30 个且对齐均值 0.9 以上就没有继续试别的定标的
+         * 必要了。常态下第一份（上次成功的那份）就能命中，点一次「分」
+         * 仍然只跑一遍识别。
+         */
+        private const val TRUSTED_PIECE_COUNT = 30
+        private const val TRUSTED_ALIGN = 0.90f
+
+        /** 两份定标分数差小于它时不换：避免相近候选之间逐帧来回跳。 */
+        private const val CAL_SCORE_EPS = 0.5f
+
+        /**
          * 暂停后「能恢复」的阈值，故意比 [LIVE_RECOVER_SCORE] 低一些。
          *
          * 两个方向的要求不对称：确认「这一步就是它」要保守（错了会画错一整盘），
@@ -1460,8 +1473,14 @@ class OverlayService : Service() {
         }
 
         // 只取**当前游戏**的定标：两套棋盘位置不同，混用等于没定标。
-        val candidates = CalibrationStore(this)
-            .candidatesFor(settings.gameSource, capture.captureWidth, capture.captureHeight)
+        // 同一游戏可能有多份（对局/测评/残局/关卡页的棋盘位置不同），
+        // 把「上次成功的那份」排在最前，命中它就不必再试别的。
+        val candidates = CalibrationStore(this).candidatesFor(
+            settings.gameSource,
+            capture.captureWidth,
+            capture.captureHeight,
+            preferred = lastCalibration,
+        )
         if (candidates.isEmpty()) {
             Log.w(TAG, "no calibration for ${capture.captureWidth}x${capture.captureHeight}")
             toast("请先在主界面「定标」")
@@ -1618,21 +1637,41 @@ class OverlayService : Service() {
                 }
 
                 if (!usedIncremental) {
-                    // 定标已收敛为「每游戏一份」，这里不再需要逐份打分择优。
-                    // 以前候选可能有多份，要逐个跑识别比较分数，且分数相近时
-                    // 还会来回跳；现在直接识别唯一的那份即可。
-                    val r = YoloRecognizer.recognize(
-                        frame,
-                        candidates.first(),
-                        det,
-                        settings.playerSide,
-                        settings.forcedSideToMove,
-                        checkScene = false,
-                    )
-                    if (r.occupied().isNotEmpty()) {
-                        usedCalibration = det.lastCalibration ?: candidates.first()
-                        recognition = r
+                    // 同一游戏可能存了多份定标（对局 / 测评 / 残局 / 关卡页的
+                    // 棋盘位置并不一致）。**逐份识别、按质量择优**：
+                    //   · 有子格数优先（漏认整片说明网格根本没对上）；
+                    //   · 其次看对齐均值（格子偏一两像素时仍然认得出，只是偏低）。
+                    //
+                    // 常态下 candidatesFor 已把「上次成功的那份」排在最前，
+                    // 它一旦达标就不再试其余候选，所以点一次「分」通常仍然
+                    // 只跑一遍识别；只有换了页面（那份定标明显变差）才会多试。
+                    var bestScore = -1f
+                    for (cal in candidates) {
+                        if (cancelRequested || token != analysisToken) return@Thread
+                        val r = YoloRecognizer.recognize(
+                            frame, cal, det,
+                            settings.playerSide, settings.forcedSideToMove,
+                            checkScene = false,
+                        )
+                        val occupied = r.occupied()
+                        if (occupied.isEmpty()) continue
+                        val align = occupied.map { it.alignmentConfidence }.average().toFloat()
+                        // 有子格数占主导，对齐均值做细分（权重 4 相当于
+                        // 对齐差 0.1 ≈ 少认 0.4 个子的代价）。
+                        val score = occupied.size + align * 4f
+                        if (recognition == null || score > bestScore + CAL_SCORE_EPS) {
+                            bestScore = score
+                            usedCalibration = det.lastCalibration ?: cal
+                            recognition = r
+                        }
+                        // 已经足够好就不再试后面的：够用即可，省下几轮识别。
+                        if (occupied.size >= TRUSTED_PIECE_COUNT && align >= TRUSTED_ALIGN) break
                     }
+                    Log.i(
+                        TAG,
+                        "calibration pick: ${candidates.size} candidates, " +
+                            "best=${String.format(java.util.Locale.US, "%.2f", bestScore)}",
+                    )
                 }
 
                 lastRecognizeMs = (System.nanoTime() - recognizeStarted) / 1_000_000

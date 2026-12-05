@@ -336,7 +336,8 @@ class SetupActivity : Activity() {
             return
         }
         // 定标要绑定到当前选中的游戏：两套棋盘位置不同，各自记一份，
-        // 切游戏就不用重新标了。
+        // 切游戏就不用重新标了。同一游戏内不同页面（对局/测评/残局/关卡）
+        // 可以各存一份，分析时会逐份识别、按质量自动择优。
         val source = SettingsStore.load(this).gameSource
         CalibrationStore(this).save(cal.withGame(source))
         Toast.makeText(this, "定标已保存（${source.label}）", Toast.LENGTH_SHORT).show()

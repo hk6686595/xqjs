@@ -53,6 +53,18 @@ enum class GameSource(
     val requireWarmDisk: Boolean,
     /** 启用 [requireWarmDisk] 时，木盘面积占比低于此值即判为空格。 */
     val minDiskRatio: Float,
+    /**
+     * 这个游戏最多保留几份定标。
+     *
+     * 同一个游戏里不同页面的棋盘位置并不一致，必须能各存一份：
+     * - 天天象棋：对局页、测评（人机/闯关）、残局页三类，取 3 份。再多也
+     *   只是同一页面反复微调留下的近似重复，识别时白白多跑几轮；
+     * - JJ：页面差异少，留 3 份足够。
+     *
+     * 上限按游戏分开，是因为「页面种类」本来就是游戏自身的属性，写成全局
+     * 常量会让其中一个游戏要么不够用、要么攒一堆用不上的候选。
+     */
+    val maxCalibrations: Int,
 ) {
     /** 天天象棋（腾讯）。现有 175 张模板都是从这里切出来的。 */
     TIAN_TIAN(
@@ -67,6 +79,8 @@ enum class GameSource(
         usePieceNet = true,
         requireWarmDisk = false,
         minDiskRatio = 0f,
+        // 对局 / 测评 / 残局 三类页面的棋盘位置不同，各一份。
+        maxCalibrations = 3,
     ),
 
     /**
@@ -87,6 +101,7 @@ enum class GameSource(
         usePieceNet = false,
         requireWarmDisk = true,
         minDiskRatio = 0.35f,
+        maxCalibrations = 3,
     ),
     ;
 

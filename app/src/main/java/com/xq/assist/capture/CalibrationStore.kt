@@ -4,17 +4,19 @@ import android.content.Context
 import org.json.JSONArray
 
 /**
- * 定标持久化：**每个游戏只保留一份**（共两份：天天象棋 / JJ）。
+ * 定标持久化：**同一游戏可以存多份**，分析时按识别质量择优。
  *
- * 必须按游戏分开：天天象棋与 JJ 的棋盘在屏幕上的位置、大小都不同
- * （JJ 上方有头像与回合倒计时、下方有操作栏），混在一起会导致
- * 切一次游戏就要重新标一次。
+ * 为什么必须支持多份：同一个游戏里，不同页面的棋盘位置和大小并不一致——
+ * 天天象棋的「对局 / 测评 / 残局 / 关卡」四类页面，棋盘的上边距、格子尺寸
+ * 能差十几到几十像素。只用一份定标必然有一半页面偏，识别率直接崩。
  *
- * 早期版本允许同游戏存多份（对局页/关卡页各一份），分析时逐份识别择优。
- * 但模板识别按定标取样，每份候选都要完整跑一遍（还可能触发精修），
- * 多份定标会直接把「点分」拖慢到十几秒。实测同一页面反复微调留下的
- * 多份差异只有十几像素，择优收益很小、代价很大，所以收敛为每游戏一份：
- * 重新保存即替换，读取时只取最新的一份。
+ * 为什么不是「无限多份」：模板识别按定标取样，每份候选都要完整跑一遍
+ * 90 格（还可能触发精修），候选越多「点分」越慢。所以：
+ * - 每个游戏的份数上限由 [GameSource.maxCalibrations] 决定（天天象棋 3 份，
+ *   对应「对局 / 测评 / 残局」三类页面）；
+ * - 保存时按 [Calibration.sameAs] 去重（近似同一页面的反复微调不会累积）；
+ * - **分析时优先用「上次成功的那份」**（见 [candidatesFor]），它命中就不用
+ *   再试其它候选，常态下一次点「分」仍然只跑一遍识别。
  */
 class CalibrationStore(context: Context) {
 
@@ -39,78 +41,127 @@ class CalibrationStore(context: Context) {
     }
 
     /**
-     * 该游戏当前可用的定标，**最多一份**。
+     * 该游戏当前可用的定标，按「该先试」的顺序排列。
      *
-     * 分辨率完全匹配的优先；否则退而求其次用「老版本未标注归属」的那份。
-     * 返回列表是为了让调用方保持既有写法，长度恒为 0 或 1。
+     * 排序规则：
+     * 1. 分辨率完全匹配的优先（分辨率不同时格子像素尺寸不同，识别必然偏）；
+     * 2. 同分辨率内按最近保存的优先（用户刚标的那份最可能是当前页面）；
+     * 3. 「未标注归属」的老定标排最后，只在前面都不行时才用。
+     *
+     * @param preferred 上次识别成功的那份；命中时直接排到最前面
      */
-    fun candidatesFor(source: GameSource, width: Int, height: Int): List<Calibration> {
+    fun candidatesFor(
+        source: GameSource,
+        width: Int,
+        height: Int,
+        preferred: Calibration? = null,
+    ): List<Calibration> {
         val key = source.key
-        val mine = loadAll().filter { it.gameKey == key }
-        val legacy = loadAll().filter { it.gameKey.isEmpty() }
-        val exact = mine.firstOrNull { it.imageWidth == width && it.imageHeight == height }
-            ?: legacy.firstOrNull { it.imageWidth == width && it.imageHeight == height }
-        val chosen = exact ?: mine.firstOrNull() ?: legacy.firstOrNull()
-        return if (chosen == null) emptyList() else listOf(chosen)
+        val all = loadAll()
+        val mine = all.filter { it.gameKey == key }
+        val legacy = all.filter { it.gameKey.isEmpty() }
+
+        fun exactFirst(list: List<Calibration>): List<Calibration> {
+            val (exact, rest) = list.partition {
+                it.imageWidth == width && it.imageHeight == height
+            }
+            return exact + rest
+        }
+
+        val ordered = (exactFirst(mine) + exactFirst(legacy))
+            .distinctBy { it.fingerprint() }
+            .take(source.maxCalibrations)
+
+        // 上次成功的那份提到最前：它是「当前页面」的最强候选，
+        // 命中时调用方只跑一次识别就够。
+        val hit = preferred?.let { p ->
+            ordered.firstOrNull {
+                it.gameKey == p.gameKey && Calibration.sameAs(it, p)
+            }
+        }
+        return if (hit != null) listOf(hit) + ordered.filter { it !== hit } else ordered
     }
 
     /**
-     * 保存一份定标：**替换该游戏的旧定标**，其它游戏不受影响。
+     * 保存一份定标。
      *
-     * 早先的实现会保留同游戏的多份历史定标，导致每次分析都要逐份识别，
-     * 把「点分」拖慢数倍。现在每游戏只留一份。
+     * 同游戏的近似重复（[Calibration.sameAs] 容差内）会被替换掉；明显不同的
+     * 页面各留一份。份数上限取该游戏的 [GameSource.maxCalibrations]，
+     * 超出时丢最旧的（loadAll 顺序是新的在前，所以保留前面几份即可）。
      */
     fun save(calibration: Calibration) {
         val target = calibration.gameKey
+        val max = GameSource.fromKey(target).maxCalibrations
         val kept = ArrayList<Calibration>()
         kept.add(calibration)
-        // 其它游戏的定标原样保留；同游戏的旧定标被这次保存替换掉。
-        // 未标注归属（游戏键为空）的旧数据视为过期垃圾，一并清掉，
-        // 否则它们会一直占据 candidatesFor 的兜底位置。
-        for (other in merged()) {
+        var mineCount = 1
+        // 未标注归属的旧数据视为过期垃圾，不再保留——它们会一直占据
+        // candidatesFor 的兜底位置，让「到底该用哪份」变得不可预测。
+        for (other in loadAll()) {
             if (other.gameKey.isEmpty()) continue
-            if (other.gameKey == target) continue
+            if (other.gameKey == target) {
+                // 同一页面（近似相同）的旧定标被这次保存替换。
+                if (Calibration.sameAs(other, calibration)) continue
+                if (mineCount >= max) continue
+                mineCount++
+            }
             kept.add(other)
         }
         write(kept)
     }
 
     /**
-     * 迁移历史数据：**每个游戏只留最新一份**。
+     * 迁移历史数据：每个游戏按 [GameSource.maxCalibrations] 截断，并合并近似重复。
      *
-     * 升级后首次打开时调用一次即可。早期版本最多攒到 6 份/游戏，
-     * 这些重复项会让分析变慢，且没有使用价值（差异只有十几像素）。
-     *
-     * 「未标注归属」的旧定标（gameKey 为空）不能直接丢：如果天天象棋还没有
-     * 自己的定标，就把最新那份迁移过去，避免升级后突然「没有定标」。
+     * 升级后首次打开时调用一次即可。`loadAll()` 的顺序是「新的在前」，
+     * 所以按顺序保留前 N 个不同页面即可。
      */
     fun compact() {
         val all = loadAll()
         if (all.isEmpty()) return
         val kept = ArrayList<Calibration>()
-        val seen = LinkedHashSet<String>()
-        // loadAll 的顺序是「新的在前」，所以每个游戏第一次出现的就是最新的。
+        val counts = HashMap<String, Int>()
+        var dropped = false
         for (cal in all) {
-            if (cal.gameKey.isEmpty()) continue
-            if (seen.add(cal.gameKey)) kept.add(cal)
+            if (cal.gameKey.isEmpty()) {
+                // 无归属的旧定标迁移给天天象棋（历史默认游戏），
+                // 而不是直接丢——否则升级后突然「没有定标」。
+                val migrated = cal.copy(gameKey = GameSource.TIAN_TIAN.key)
+                val max = GameSource.TIAN_TIAN.maxCalibrations
+                val n = counts[migrated.gameKey] ?: 0
+                if (n < max &&
+                    kept.none { it.gameKey == migrated.gameKey && Calibration.sameAs(it, migrated) }
+                ) {
+                    kept.add(migrated)
+                    counts[migrated.gameKey] = n + 1
+                }
+                dropped = true
+                continue
+            }
+            val max = GameSource.fromKey(cal.gameKey).maxCalibrations
+            val n = counts[cal.gameKey] ?: 0
+            if (n >= max) {
+                dropped = true
+                continue
+            }
+            if (kept.any { it.gameKey == cal.gameKey && Calibration.sameAs(it, cal) }) {
+                dropped = true
+                continue
+            }
+            kept.add(cal)
+            counts[cal.gameKey] = n + 1
         }
-        // 无归属的旧定标：迁移给「天天象棋」（历史默认游戏），但仅当它还没有定标。
-        val legacy = all.firstOrNull { it.gameKey.isEmpty() }
-        if (legacy != null && GameSource.TIAN_TIAN.key !in seen) {
-            kept.add(legacy.copy(gameKey = GameSource.TIAN_TIAN.key))
-            seen.add(GameSource.TIAN_TIAN.key)
-        }
-        if (kept.size != all.size || all.any { it.gameKey.isEmpty() }) write(kept)
+        if (dropped) write(kept)
     }
 
-    /** 按游戏键去重（同游戏只留最新一份）。 */
-    private fun merged(): List<Calibration> {
-        val kept = ArrayList<Calibration>()
-        val seen = HashSet<String>()
-        for (cal in loadAll()) {
-            if (seen.add(cal.gameKey)) kept.add(cal)
-        }
-        return kept
+    /** 删除某一份定标（界面上「删掉这个错误定标」用）。 */
+    fun remove(calibration: Calibration) {
+        write(
+            loadAll().filterNot {
+                it.gameKey == calibration.gameKey &&
+                    Calibration.sameAs(it, calibration, tol = 1e-4f)
+            },
+        )
     }
 
     private fun write(list: List<Calibration>) {
