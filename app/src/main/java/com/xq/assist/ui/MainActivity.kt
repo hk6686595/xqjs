@@ -236,7 +236,7 @@ class MainActivity : Activity() {
         card.addView(Design.divider(this))
 
         val calibrationRow = Design.row(
-            this, "校准棋盘", null, "对局/测评/残局页各标一份，识别时自动择优",
+            this, "校准棋盘", null, "进游戏点悬浮「标」抓帧；对局/测评/残局各标一份",
             onClick = { openSetup() },
         )
         calibrationValue = calibrationRow.valueView
@@ -608,19 +608,65 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------ 定标/悬浮
 
+    /**
+     * 定标必须对着**游戏画面**取帧。
+     *
+     * 定标页自己就在屏幕上，如果在助手界面点进来现场抓帧，抓到的只会是助手
+     * 自己（或桌面）。所以这里只负责把悬浮层打开、拉起游戏：进入游戏后，
+     * 悬浮主按钮会显示「标」，点它才在游戏画面上抓帧并打开定标页。
+     */
     private fun openSetup() {
         if (ScreenCaptureService.instance == null) {
             status.text = "请先「开始抓屏」再校准棋盘"
             return
         }
-        if (OverlayService.isShowing) {
+        if (!Settings.canDrawOverlays(this)) {
+            status.text = "请先允许「显示在其他应用上层」"
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+            return
+        }
+        if (!OverlayService.isShowing) {
             startService(
                 Intent(this, OverlayService::class.java).apply {
-                    action = OverlayService.ACTION_HIDE
+                    action = OverlayService.ACTION_SHOW
                 },
             )
         }
-        startActivity(Intent(this, SetupActivity::class.java))
+        val launch = gameLaunchIntent()
+        if (launch == null) {
+            status.text = "没找到「${settings.gameSource.label}」的启动入口，请手动打开游戏"
+            return
+        }
+        startActivity(launch)
+        Toast.makeText(
+            this,
+            "在游戏里点悬浮「标」：依次点棋盘左上角、右下角的交叉点",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+
+    /** 当前识别目标的启动入口；渠道包不是主包名时再按包前缀兜底查一次。 */
+    private fun gameLaunchIntent(): Intent? {
+        for (pkg in settings.gameSource.packageNames) {
+            packageManager.getLaunchIntentForPackage(pkg)?.let {
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                return it
+            }
+        }
+        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val match = packageManager.queryIntentActivities(main, 0).firstOrNull {
+            settings.gameSource.matchesPackage(it.activityInfo.packageName)
+        } ?: return null
+        return Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            setClassName(match.activityInfo.packageName, match.activityInfo.name)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
     }
 
     private fun setOverlayEnabled(enabled: Boolean) {

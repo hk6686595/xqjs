@@ -28,8 +28,8 @@ enum class GameSource(
      * 成「不在游戏」继续收起。曾经把天天象棋写成 `com.tencent.tmgp.chess`，
      * 实际是 `com.tencent.qqgame.xq`，就是这么翻车的。
      *
-     * 除了这里的清单，运行时还会用「成功识别出棋盘那一刻的前台包名」自动
-     * 学习（见 OverlayService.confirmLearnedPackage），两条路互为兜底。
+     * 这里只放固定值，不做运行时学习：包名是游戏自身的属性，学错了反而
+     * 会把错误结果持久化下来。渠道包统一靠前缀匹配覆盖。
      */
     val packageNames: List<String>,
     /**
@@ -71,9 +71,9 @@ enum class GameSource(
         key = "tiantian",
         label = "天天象棋",
         templateDir = "templates",
-        // com.tencent.qqgame.xq 是实测确认的包名（2026-11 真机）；
-        // 另一个是常见的腾讯手游包名前缀，留着做兜底。
-        packageNames = listOf("com.tencent.qqgame.xq", "com.tencent.tmgp.chess"),
+        // com.tencent.qqgame.xq 是实测确认的包名（2026-12 真机）；
+        // 各渠道包靠前缀匹配覆盖。
+        packageNames = listOf("com.tencent.qqgame.xq"),
         emptyDarkRatioMax = 0.08f,
         sampleRadius = 0.34f,
         usePieceNet = true,

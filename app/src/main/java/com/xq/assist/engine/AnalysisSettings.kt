@@ -38,16 +38,6 @@ data class AnalysisSettings(
     val gameSource: GameSource = GameSource.TIAN_TIAN,
     /** 使用哪个引擎做分析。 */
     val engineKind: EngineKind = EngineKind.PIKAFISH,
-    /**
-     * 「自动收起」认可的前台包名，按 [GameSource.key] 分别记录。
-     *
-     * 为什么不只用 GameSource.packageNames：渠道包太多（OPPO/Huawei/小米/
-     * TapTap… 各不相同），写死的清单一旦漏了某个变体，现象就是「切出去会
-     * 收起、切回游戏再也不显示」——因为切回来时前台包名不在清单里，被判成
-     * 「不在游戏」继续收起。所以清单之外再加一层**实测自动学习**：每次在
-     * 游戏里成功分析出棋盘后，把当时的前台包名记下来，两条路互为兜底。
-     */
-    val learnedGamePackages: Map<String, String> = emptyMap(),
 ) {
     fun effectiveThreads(): Int =
         if (threads > 0) threads.coerceIn(1, 8)
@@ -117,27 +107,6 @@ object SettingsStore {
     private const val KEY_AUTO_ANALYZE = "auto_analyze"
     private const val KEY_GAME_SOURCE = "game_source"
     private const val KEY_ENGINE_KIND = "engine_kind"
-
-    /** 已学习到的前台包名，键是 GameSource.key。 */
-    fun loadLearnedPackage(context: Context, source: GameSource): String? {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return prefs.getString("learned_pkg_${source.key}", null)
-    }
-
-    /** 记录一次实测到的游戏包名（同一来源只保留最近一次）。 */
-    fun saveLearnedPackage(context: Context, source: GameSource, pkg: String) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (prefs.getString("learned_pkg_${source.key}", null) == pkg) return
-        prefs.edit().putString("learned_pkg_${source.key}", pkg).apply()
-    }
-
-    /** 清掉学习结果（包名判断出错时用来复位）。 */
-    fun clearLearnedPackages(context: Context) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val edit = prefs.edit()
-        for (source in GameSource.entries) edit.remove("learned_pkg_${source.key}")
-        edit.apply()
-    }
 
     fun load(context: Context): AnalysisSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

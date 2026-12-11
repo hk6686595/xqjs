@@ -29,7 +29,6 @@ class SettingsActivity : Activity() {
     private lateinit var liveSwitch: Design.SwitchRow
     private lateinit var autoSwitch: Design.SwitchRow
     private lateinit var diagnosticSwitch: Design.SwitchRow
-    private lateinit var learnedRow: Design.Row
     private lateinit var note: TextView
 
     private var settings = AnalysisSettings()
@@ -93,12 +92,6 @@ class SettingsActivity : Activity() {
             card.addView(autoSwitch)
             diagnosticSwitch = Design.SwitchRow(this)
             card.addView(diagnosticSwitch)
-
-            card.addView(Design.divider(this))
-            learnedRow = Design.row(this, "重新学习游戏包名", null,
-                "切出游戏不收起时点这里复位",
-                onClick = { forgetPackages() })
-            card.addView(learnedRow)
         })
 
         root.addView(
@@ -218,9 +211,6 @@ class SettingsActivity : Activity() {
             if (!syncing) persist { it.copy(saveDiagnosticFrame = checked) }
         }
         syncing = false
-
-        val learned = SettingsStore.loadLearnedPackage(this, settings.gameSource)
-        learnedRow.valueView.text = learned ?: "未记录"
     }
 
     private fun sideIndex(side: Int): Int = when (side) {
@@ -246,11 +236,6 @@ class SettingsActivity : Activity() {
                 },
             )
         }
-        render()
-    }
-
-    private fun forgetPackages() {
-        SettingsStore.clearLearnedPackages(this)
         render()
     }
 }

@@ -43,6 +43,7 @@ import com.xq.assist.engine.EngineProgress
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.engine.Uci
 import com.xq.assist.service.ScreenCaptureService
+import com.xq.assist.ui.SetupActivity
 import kotlin.math.abs
 
 /**
@@ -209,12 +210,13 @@ class OverlayService : Service() {
     private var foregroundWatchRunning = false
     /** 上一次看到的前台包名，仅用于日志去重。 */
     private var lastForegroundPkg: String? = null
-    /** 已学习/缓存到的游戏包名，避免每个 tick 都读 SharedPreferences。 */
-    private var lastLearnedPackage: String? = null
-    /** 抓帧前记下的前台包名，识别确认是棋盘后才转正（见 confirmLearnedPackage）。 */
-    @Volatile
-    private var pendingLearnedPackage: String? = null
     private val foregroundHandler = Handler(Looper.getMainLooper())
+
+    /** 当前游戏还没有定标：主按钮显示「标」，点击时先在游戏画面里抓一帧。 */
+    private var calibrationNeeded = false
+
+    /** 正在抓取定标画面（防止连点重复进入）。 */
+    private var calibrationCapture = false
 
     /** 悬浮层的屏幕宽度（显示时记录，拖拽时用来判断圆片放左边还是右边）。 */
     private var screenWidthPx = 0
@@ -356,12 +358,11 @@ class OverlayService : Service() {
                 } else {
                     val previousSource = settings.gameSource
                     settings = SettingsStore.load(this)
-                    // 换了识别目标就要丢掉旧的包名缓存，否则会把 JJ 的包名
-                    // 当成天天象棋的来用。
+                    // 换了识别目标就清掉日志去重缓存（包名按来源固定，互不干扰）。
                     if (settings.gameSource != previousSource) {
-                        lastLearnedPackage = null
                         lastForegroundPkg = null
                     }
+                    refreshTriggerLabel()
                     hintView?.showCellLabels = settings.showCellLabels
                     hintView?.invalidate()
                     sideChip?.text = sideChipText(settings.forcedSideToMove)
@@ -529,10 +530,14 @@ class OverlayService : Service() {
         warmUpAsync()
         startForegroundWatch()
         restartLiveIfNeeded()
+        refreshTriggerLabel()
+        // 没有定标时按钮就是「标」：它是进入游戏后第一件要做的事。
         // 标注关掉时明确说一声：它是「分」分析后最主要的核对手段，
         // 用户很容易在不知情的情况下把它关了，然后以为功能坏了。
         toast(
             when {
+                calibrationNeeded ->
+                    "还没有定标：点「标」对着棋盘点左上、右下两个交叉点"
                 !settings.showCellLabels ->
                     "悬浮提示已开启（棋子标注已关闭，点旁边「隐」可打开）"
                 settings.liveLabels && lastSnapshot == null ->
@@ -628,7 +633,7 @@ class OverlayService : Service() {
      * 判据按可靠性从高到低：
      *
      * 1. 前台是**本应用** → 不收起（用户正在看助手界面，可能正要定标）。
-     * 2. 前台命中游戏包名（已学习到的优先，其次内置的）→ 显示。
+     * 2. 前台命中该游戏的固定包名（前缀匹配各渠道包）→ 显示。
      * 3. 前台是明确的其他应用 → 收起。
      * 4. 读不到前台包名 → **显示**。
      *
@@ -641,45 +646,14 @@ class OverlayService : Service() {
         if (nowPkg != lastForegroundPkg) {
             Log.i(
                 TAG,
-                "foreground=$nowPkg learned=${learnedPackage()} " +
-                    "builtin=${settings.gameSource.packageNames}",
+                "foreground=$nowPkg builtin=${settings.gameSource.packageNames}",
             )
             lastForegroundPkg = nowPkg
         }
         // 自己：保持显示，别让用户在自己界面里看不到按钮。
         if (nowPkg == packageName) return true
-        // 内置清单（含各渠道包）命中即算在游戏里。
-        if (settings.gameSource.matchesPackage(nowPkg)) return true
-        // 再认一次运行时学到的包名。
-        return learnedPackage()?.let { nowPkg == it || nowPkg.startsWith("$it.") } ?: false
-    }
-
-    /**
-     * 抓帧前先记下「此刻的前台包名」，识别出棋盘后（[confirmLearnedPackage]）
-     * 才真正采纳。
-     *
-     * 分两步是因为：抓帧那会儿游戏一定在前台，但识别要跑几百毫秒甚至几秒，
-     * 期间用户可能已经切走。所以记录要在抓帧前做，确认要在识别后做。
-     */
-    private fun rememberForegroundPackage() {
-        val pkg = ForegroundWatch.foregroundPackage(this)
-        pendingLearnedPackage = if (pkg != null && pkg != packageName) pkg else null
-    }
-
-    /** 识别确认是棋盘后调用，把抓帧前记下的包名正式记为游戏包名。 */
-    private fun confirmLearnedPackage() {
-        val pkg = pendingLearnedPackage ?: return
-        if (pkg.startsWith("com.android.") || pkg.startsWith("com.google.android.")) return
-        SettingsStore.saveLearnedPackage(this, settings.gameSource, pkg)
-        lastLearnedPackage = pkg
-        Log.i(TAG, "learned game package $pkg for ${settings.gameSource.key}")
-    }
-
-    private fun learnedPackage(): String? {
-        lastLearnedPackage?.let { return it }
-        val pkg = SettingsStore.loadLearnedPackage(this, settings.gameSource)
-        lastLearnedPackage = pkg
-        return pkg
+        // 固定包名（含各渠道包前缀）命中即算在游戏里。
+        return settings.gameSource.matchesPackage(nowPkg)
     }
 
     /**
@@ -1432,8 +1406,116 @@ class OverlayService : Service() {
                 warmUpRunning = false
                 warmUpError = error
                 if (!isShowing) return@post
-                if (!editing && !busy) trigger?.text = "分"
+                refreshTriggerLabel()
                 if (error != null) Log.w(TAG, "warm-up: $error")
+            }
+        }.start()
+    }
+
+    // ---------------------------------------------------------------- 定标
+
+    /** 当前游戏是否有定标（任何分辨率都算；没有才把主按钮切成「标」）。 */
+    private fun hasCalibration(): Boolean =
+        CalibrationStore(this).loadForGame(settings.gameSource).isNotEmpty()
+
+    /**
+     * 结算主按钮文案：没有定标 →「标」。
+     *
+     * 定标必须在**游戏画面**上取帧，而主界面本身也是屏幕内容；从主界面点
+     * 「校准棋盘」只会抓到助手自己。因此把入口放到游戏里的悬浮按钮上：
+     * 进入游戏后看到「标」，点一下就能用当前棋盘画面定标。
+     */
+    private fun refreshTriggerLabel() {
+        if (editing || busy) return
+        calibrationNeeded = !hasCalibration()
+        trigger?.text = when {
+            calibrationNeeded -> "标"
+            warmUpRunning -> "预"
+            else -> "分"
+        }
+    }
+
+    /**
+     * 在游戏画面上抓一帧，存成临时 PNG 后打开定标页。
+     *
+     * 与 [analyseNow] 一样先把悬浮层从 WindowManager 摘掉，否则「标」/圆片
+     * 会被截进定标图；等定标页结束（保存或返回）再由它把悬浮层拉起来。
+     */
+    private fun startCalibrationCapture() {
+        if (calibrationCapture || busy || editing) return
+        val capture = ScreenCaptureService.instance ?: run {
+            toast("请先在主界面「开始抓屏」")
+            return
+        }
+        if (!isShowing) return
+        calibrationCapture = true
+        busy = true
+        trigger?.text = "…"
+        toast("正在抓取游戏画面…")
+
+        val hp = hintParams
+        val tp = triggerParams
+        val cp = sideChipParams
+        val lcp = labelChipParams
+        val removedHint = hintView
+        val removedTrigger = trigger
+        val removedChip = sideChip
+        val removedLabel = labelChip
+        val manager = wm
+        if (manager != null) {
+            if (removedHint != null) runCatching { manager.removeView(removedHint) }
+            if (removedTrigger != null) runCatching { manager.removeView(removedTrigger) }
+            if (removedChip != null) runCatching { manager.removeView(removedChip) }
+            if (removedLabel != null) runCatching { manager.removeView(removedLabel) }
+            engineChip?.let { runCatching { manager.removeView(it) } }
+        }
+        overlayExtra = false
+
+        Thread {
+            try {
+                // 等窗口真正从合成里消失，和「分」抓帧保持同样的等待。
+                Thread.sleep(140)
+                val bmp = capture.captureFrame() ?: run {
+                    main.post {
+                        reattachAfterCapture(
+                            removedHint, removedTrigger, removedChip, removedLabel,
+                            hp, tp, cp, lcp,
+                        )
+                        toast("抓帧失败：${capture.lastError ?: "未知原因"}")
+                    }
+                    return@Thread
+                }
+                val outFile = java.io.File(filesDir, "calibration-capture.png")
+                java.io.FileOutputStream(outFile).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                bmp.recycle()
+                main.post {
+                    if (!isShowing) return@post
+                    // 收起悬浮层，避免按钮压在定标页上；定标页结束时负责恢复。
+                    hideOverlay()
+                    startActivity(
+                        Intent(this, SetupActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            putExtra(SetupActivity.EXTRA_IMAGE_PATH, outFile.absolutePath)
+                            putExtra(SetupActivity.EXTRA_FROM_OVERLAY, true)
+                        },
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "calibration capture failed", t)
+                main.post {
+                    reattachAfterCapture(
+                        removedHint, removedTrigger, removedChip, removedLabel,
+                        hp, tp, cp, lcp,
+                    )
+                    toast("抓帧失败：${t.message}")
+                }
+            } finally {
+                busy = false
+                calibrationCapture = false
+                // 抓帧失败时视图已挂回，按钮要从「…」恢复成「标」。
+                main.post { refreshTriggerLabel() }
             }
         }.start()
     }
@@ -1458,10 +1540,6 @@ class OverlayService : Service() {
         }
         settings = SettingsStore.load(this)
 
-        // 抓帧前记下此刻的前台包名；识别确认是棋盘后再正式记为该游戏的包名。
-        // 渠道包名千差万别，实测比写死可靠得多。
-        rememberForegroundPackage()
-
         // 当前游戏还没有自己的检测模型时明确拒绝。
         // 绝不能借用另一套权重——两套棋子画法不同，硬套只会读出一盘错子。
         if (ensureDetector() == null) {
@@ -1483,7 +1561,9 @@ class OverlayService : Service() {
         )
         if (candidates.isEmpty()) {
             Log.w(TAG, "no calibration for ${capture.captureWidth}x${capture.captureHeight}")
-            toast("请先在主界面「定标」")
+            // 还没有定标：直接在游戏画面里抓帧进定标页，比一句「请先定标」
+            // 有用——用户此刻就在游戏里，正是取帧的唯一时机。
+            startCalibrationCapture()
             return
         }
         // 按引擎分别检查可用性：象眼走 JNI（原生库没加载就是 ABI 不支持），
@@ -1790,12 +1870,6 @@ class OverlayService : Service() {
                 }.onFailure { Log.w(TAG, "build live refs failed", it) }
                 overlayExtra = false
 
-                // 识别出足够多的棋子 → 刚才那一帧确实是棋盘，说明点「分」时
-                // 游戏就在前台。这时再确认一次包名，比单纯信任「点按钮那一刻
-                // 的前台应用」可靠：用户若在助手界面误点，识别不出棋盘，
-                // 就不会把助手/桌面误记成游戏。
-                if (result.occupied().size >= 10) confirmLearnedPackage()
-
                 dumpDiagnostics(frame, usedCalibration, result, settings)
                 // 轮走方由 YoloRecognizer 已经推断好，直接用它的结论。
                 val sideGuess = SideGuess(result.sideToMove, result.sideReason)
@@ -2036,9 +2110,7 @@ class OverlayService : Service() {
                 // 只有「本次 worker 仍是最后一次」时才恢复按钮，避免覆盖新分析。
                 if (activeToken == token) {
                     activeToken = 0
-                    main.post {
-                        if (!editing) trigger?.text = "分"
-                    }
+                    main.post { refreshTriggerLabel() }
                 }
             }
         }.start()
@@ -2288,7 +2360,9 @@ class OverlayService : Service() {
                 capture.captureWidth,
                 capture.captureHeight,
             ).firstOrNull() ?: run {
-            toast("请先在主界面「定标」")
+            // 没有定标时「标」会走 startCalibrationCapture；这里兜底同一入口，
+            // 避免长按「分」进入一个什么都没有的微调模式。
+            startCalibrationCapture()
             return
         }
 
@@ -2350,7 +2424,7 @@ class OverlayService : Service() {
         }
         sideChip?.visibility = if (overlayVisible) View.VISIBLE else View.GONE
         labelChip?.visibility = if (overlayVisible) View.VISIBLE else View.GONE
-        trigger?.text = "分"
+        refreshTriggerLabel()
     }
 
     // ---------------------------------------------------------------- 工具
@@ -2604,6 +2678,8 @@ class OverlayService : Service() {
                                 if (held >= 600) cancelEditMode() else saveEditMode()
                             }
                             busy -> analyseNow()
+                            // 没有定标时按钮显示「标」：点/长按都是抓游戏画面定标。
+                            calibrationNeeded -> startCalibrationCapture()
                             held >= 600 -> enterEditMode()
                             else -> analyseNow()
                         }

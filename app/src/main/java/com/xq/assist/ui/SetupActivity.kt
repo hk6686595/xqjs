@@ -1,7 +1,9 @@
 package com.xq.assist.ui
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -13,6 +15,7 @@ import com.xq.assist.capture.Calibration
 import com.xq.assist.capture.CalibrationStore
 import com.xq.assist.capture.YoloDetector
 import com.xq.assist.engine.SettingsStore
+import com.xq.assist.overlay.OverlayService
 import com.xq.assist.service.ScreenCaptureService
 
 /**
@@ -39,6 +42,20 @@ class SetupActivity : Activity() {
 
     /** 自动微调进行中（YOLO 检测一次即可，通常 0.2–1 秒）。 */
     private var refining = false
+
+    companion object {
+        /** 悬浮层在游戏画面里抓好的截图路径。 */
+        const val EXTRA_IMAGE_PATH = "capture_image_path"
+
+        /** 由悬浮层打开：结束后要恢复悬浮层（否则要用户手动再开一次）。 */
+        const val EXTRA_FROM_OVERLAY = "from_overlay"
+    }
+
+    private val fromOverlay: Boolean
+        get() = intent.getBooleanExtra(EXTRA_FROM_OVERLAY, false)
+
+    private val imagePath: String?
+        get() = intent.getStringExtra(EXTRA_IMAGE_PATH)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -144,6 +161,9 @@ class SetupActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
         btnGrab = Design.chip(this, "重新抓取").apply { setOnClickListener { capture() } }
+        // 从游戏内悬浮层进来时，截图已经抓好并带着游戏画面；这里再抓只会
+        // 抓到定标页自己，干脆去掉这个入口。
+        if (fromOverlay) btnGrab.visibility = View.GONE
         btnRefine = Design.chip(this, "自动微调").apply { setOnClickListener { refine() } }
         btnZoom = Design.chip(this, "放大").apply {
             setOnClickListener {
@@ -222,7 +242,31 @@ class SetupActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (view.bitmap == null) capture()
+        if (view.bitmap == null) {
+            val path = imagePath
+            if (path != null) loadCapturedImage(path) else capture()
+        }
+    }
+
+    /**
+     * 载入悬浮层在**游戏画面**里抓好的截图。
+     *
+     * 不能在定标页里现场抓：定标页自己就在屏幕上，抓到的只会是助手界面。
+     */
+    private fun loadCapturedImage(path: String) {
+        setStep("…", "正在载入游戏画面…")
+        Thread {
+            val bmp = BitmapFactory.decodeFile(path)
+            runOnUiThread {
+                if (bmp == null) {
+                    setStep("!", "载入画面失败，请回游戏重新点「标」")
+                    return@runOnUiThread
+                }
+                // 用过的临时帧删掉，避免在应用目录里越攒越多。
+                runCatching { java.io.File(path).delete() }
+                applyBitmap(bmp)
+            }
+        }.start()
     }
 
     private fun capture() {
@@ -239,22 +283,27 @@ class SetupActivity : Activity() {
                     setStep("!", "抓帧失败：${service.lastError ?: "未知原因"}")
                     return@runOnUiThread
                 }
-                view.bitmap = bmp
-                disable(btnRefine, false)
-                // 该游戏此前定过标就先铺上去，方便在原位置微调，
-                // 而不是每次都从两个空点开始重标。
-                val source = SettingsStore.load(this).gameSource
-                val existing = CalibrationStore(this).loadForGame(source).firstOrNull()
-                if (existing != null) {
-                    view.applyCalibration(existing)
-                    renderSaveState(true)
-                    setStep("②", "已载入「${source.label}」的旧定标，可微调或重新点两点")
-                } else {
-                    renderSaveState(false)
-                    setStep("①", "依次点击棋盘【左上角】【右下角】的交叉点")
-                }
+                applyBitmap(bmp)
             }
         }.start()
+    }
+
+    /** 把截图铺到定标视图上，并带出该游戏已有的定标方便微调。 */
+    private fun applyBitmap(bmp: Bitmap) {
+        view.bitmap = bmp
+        disable(btnRefine, false)
+        // 该游戏此前定过标就先铺上去，方便在原位置微调，
+        // 而不是每次都从两个空点开始重标。
+        val source = SettingsStore.load(this).gameSource
+        val existing = CalibrationStore(this).loadForGame(source).firstOrNull()
+        if (existing != null) {
+            view.applyCalibration(existing)
+            renderSaveState(true)
+            setStep("②", "已载入「${source.label}」的旧定标，可微调或重新点两点")
+        } else {
+            renderSaveState(false)
+            setStep("①", "依次点击棋盘【左上角】【右下角】的交叉点")
+        }
     }
 
     /**
@@ -327,6 +376,19 @@ class SetupActivity : Activity() {
     private fun disable(target: TextView, disabled: Boolean) {
         target.isEnabled = !disabled
         target.alpha = if (disabled) 0.4f else 1f
+    }
+
+    override fun onDestroy() {
+        if (fromOverlay) {
+            // 从游戏里点「标」进来的：退出定标页就回到游戏，顺手恢复悬浮层，
+            // 不然用户还得回主界面再打开一次。
+            startService(
+                Intent(this, OverlayService::class.java).apply {
+                    action = OverlayService.ACTION_SHOW
+                },
+            )
+        }
+        super.onDestroy()
     }
 
     private fun save() {

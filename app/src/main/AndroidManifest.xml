@@ -18,6 +18,16 @@
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
 
+    <!--
+        Android 11+ 包可见性：助手需要直接拉起识别目标的游戏，让用户在游戏
+        画面里点悬浮「标」完成定标。只声明实测过的包名（含 JJ 的 OPPO 渠道包）。
+    -->
+    <queries>
+        <package android:name="com.tencent.qqgame.xq" />
+        <package android:name="cn.jj.chess" />
+        <package android:name="cn.jj.chess.nearme.gamecenter" />
+    </queries>
+
     <application
         android:allowBackup="true"
         android:extractNativeLibs="true"
