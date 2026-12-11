@@ -925,12 +925,21 @@ class OverlayService : Service() {
             return
         }
 
-        val probed = capture.withLatestFrame { frame -> source.probeFrame(frame, calibration) }
-            ?: return
+        val probed = capture.withLatestFrame { frame ->
+            val p = source.probeFrame(frame, calibration)
+            // 悬浮箭头收起时才扫游戏高亮：箭头本身也可能偏绿。
+            val markers = if (!overlayExtra) {
+                PixelProbe.scanHighlightMarkers(frame, calibration)
+            } else {
+                null
+            }
+            p to markers
+        } ?: return
         val serial = probed.first
         if (serial <= liveTrustAfterSerial) return
         liveLastProbedSerial = serial
-        val probe = probed.second
+        val probe = probed.second.first
+        val markers = probed.second.second
 
         val flipped = snapshot.flipped
         fun normalize(index: Int): Int {
@@ -945,16 +954,16 @@ class OverlayService : Service() {
         val changed = HashSet<Int>()
 
         // 1) 棋盘 vs 画面占位：不依赖上一帧，漏掉一步也能自己发现。
-        if (!overlayExtra) {
-            for (display in 0 until Board.SIZE) {
-                val norm = normalize(display)
-                val expected = snapshot.board.at(norm) != Pieces.EMPTY
-                val actual = source.probeOccupied(probe.cells[display])
-                if (expected && !actual) {
-                    left.add(norm)
-                } else if (!expected && actual) {
-                    arrived.add(norm)
-                }
+        //    箭头可见时也做：箭头是细线，落子造成的占位变化远大于它；之前
+        //    整体跳过会把「落在箭头下的走子」漏掉，随后基线被更新、整盘卡死。
+        for (display in 0 until Board.SIZE) {
+            val norm = normalize(display)
+            val expected = snapshot.board.at(norm) != Pieces.EMPTY
+            val actual = source.probeOccupied(probe.cells[display])
+            if (expected && !actual) {
+                left.add(norm)
+            } else if (!expected && actual) {
+                arrived.add(norm)
             }
         }
 
@@ -984,6 +993,30 @@ class OverlayService : Service() {
                 liveTrustAfterSerial = ScreenCaptureService.instance?.frameSerial ?: -1L
             }
             return
+        }
+
+        // 3) 游戏自己的「最后一步」高亮：绿色十字（起点）+ 绿色圆圈（落点）
+        //    直接给出确定性的 from/to，不再靠字形猜。只在悬浮箭头收起时扫描，
+        //    避免第一根箭头偏绿造成误判。
+        if (!overlayExtra && markers != null) {
+            val markerMove = markerMove(markers, snapshot)
+            if (markerMove != null) {
+                val updated = applyLiveMoves(snapshot, listOf(markerMove)) ?: return
+                lastSnapshot = updated
+                snapshotFromLive = true
+                liveBaseline = probe
+                liveLastProbedSerial = serial
+                liveFirstMismatchAt = 0L
+                livePaused = false
+                Log.i(TAG, "live marker from=${markerMove.from} to=${markerMove.to}")
+                main.post {
+                    if (!isShowing || busy) return@post
+                    hintView?.showLiveCells(updated.cells)
+                }
+                cancelAutoAnalysis()
+                maybeAutoAnalyse(updated, calibration)
+                return
+            }
         }
 
         if (left.isEmpty() && arrived.isEmpty()) {
@@ -1186,6 +1219,45 @@ class OverlayService : Service() {
             sideReason = "实时跟随：按走子顺序推断",
             gridFit = snapshot.gridFit,
         )
+    }
+
+    /**
+     * 从游戏自身的「最后一步」高亮还原这一手。
+     *
+     * 取绿色标记像素最多的几个交叉点（起点十字 + 落点圆圈），两两组合，
+     * 只接受**当前轮走方**的合法着法；多个候选时取标记像素和最大的一对。
+     * 这是确定性判定，不再依赖字形相似度，也不会被落点高亮染色影响。
+     */
+    private fun markerMove(markers: IntArray, snapshot: Recognition): Move? {
+        val cells = (0 until Board.SIZE)
+            .filter { markers[it] >= PixelProbe.MARK_MIN_PIXELS }
+            .sortedByDescending { markers[it] }
+            .take(4)
+        if (cells.size < 2) return null
+        var bestScore = 0
+        var best: Move? = null
+        for (a in cells) {
+            for (b in cells) {
+                if (a == b) continue
+                val from = displayToBoard(a, snapshot.flipped)
+                val to = displayToBoard(b, snapshot.flipped)
+                val move = Move(from, to)
+                if (!Rules.isLegalMove(snapshot.board, move, snapshot.sideToMove)) continue
+                val score = markers[a] + markers[b]
+                if (score > bestScore) {
+                    bestScore = score
+                    best = move
+                }
+            }
+        }
+        return best
+    }
+
+    private fun displayToBoard(index: Int, flipped: Boolean): Int {
+        if (!flipped) return index
+        val x = Board.xOf(index)
+        val y = Board.yOf(index)
+        return Board.index(Board.COLS - 1 - x, Board.ROWS - 1 - y)
     }
 
     // ------------------------------------------------------------ 自动分析

@@ -10,8 +10,8 @@ android {
         applicationId = "com.xq.assist"
         minSdk = 29
         targetSdk = 36
-        versionCode = 38
-        versionName = "0.7.9"
+        versionCode = 39
+        versionName = "0.8.0"
 
         ndk {
             // 真机 arm64；雷电模拟器 x86_64（用于开发期联调）

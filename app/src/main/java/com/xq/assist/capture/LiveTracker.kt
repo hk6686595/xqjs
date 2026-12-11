@@ -331,10 +331,10 @@ object LiveTracker {
             return null
         }
         fun fromHinted(index: Int): Boolean =
-            index in leftCells || index in changedCells
+            index in leftCells || index in arrivedCells || index in changedCells
 
         fun toHinted(index: Int): Boolean =
-            index in arrivedCells || index in changedCells
+            index in arrivedCells || index in leftCells || index in changedCells
 
         val evaluator = Evaluator(board, probe, refs, source, flipped)
         var bestScore = -2f
@@ -377,7 +377,11 @@ object LiveTracker {
         if (best.isEmpty()) return null
         // 起点被帧差确认「空出来」时，绝对占用可能把起点十字误判成棋子；
         // 此时允许整盘分比 base 略低，否则要求明确提升。
-        val minGain = if (best.first().from in leftCells) -0.05f else RESCUE_MIN_GAIN
+        val sourceCell = best.first().from
+        val sourceConfirmed = sourceCell in leftCells ||
+            sourceCell in arrivedCells ||
+            sourceCell in changedCells
+        val minGain = if (sourceConfirmed) -0.05f else RESCUE_MIN_GAIN
         if (bestScore < base + minGain) return null
         if (bestScore < RESCUE_ABS_MIN) return null
         return Located(best, bestScore, rescued = true)

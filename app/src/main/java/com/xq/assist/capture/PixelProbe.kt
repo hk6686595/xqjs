@@ -122,6 +122,65 @@ object PixelProbe {
     }
 
     /**
+     * 游戏「最后一步」高亮的绿色判定。
+     *
+     * 天天象棋在起点画绿色十字、落点画绿色圆圈。实测高亮核心约
+     * RGB(64,138,108)～(87,133,102)：绿通道明显高于红、蓝；而悬浮层的
+     * PV 箭头偏浅青（R>110，G−R<40），会被这组阈值排除。
+     */
+    private const val MARK_G_R = 40
+    private const val MARK_G_B = 15
+    private const val MARK_G_MIN = 115
+
+    /** 一个交叉点至少命中多少标记像素才认为是高亮标记（2px 步进扫描）。 */
+    const val MARK_MIN_PIXELS = 18
+
+    /**
+     * 扫描棋盘上的「最后一步」高亮，返回**屏幕显示坐标**下每个交叉点的
+     * 绿色标记像素数（下标 = y*9+x）。
+     *
+     * 这是实时跟随的确定性信号：起点十字 + 落点圆圈直接给出 from/to，
+     * 不需要字形相似度、也不受落点高亮染色影响。调用方只应在悬浮层
+     * 箭头已收起时扫描（箭头虽然颜色更浅，但第一根箭头仍可能偏绿）。
+     */
+    fun scanHighlightMarkers(bitmap: Bitmap, calibration: Calibration): IntArray {
+        val out = IntArray(Board.SIZE)
+        val w = bitmap.width
+        val h = bitmap.height
+        val left = (calibration.left * w).toInt().coerceIn(0, w - 1)
+        val right = (calibration.right * w).toInt().coerceIn(left + 1, w)
+        val top = (calibration.top * h).toInt().coerceIn(0, h - 1)
+        val bottom = (calibration.bottom * h).toInt().coerceIn(top + 1, h)
+        val bw = right - left
+        val bh = bottom - top
+        if (bw < 16 || bh < 16) return out
+        val px = IntArray(bw * bh)
+        bitmap.getPixels(px, 0, bw, left, top, bw, bh)
+        val stepX = bw / (Board.COLS - 1).toFloat()
+        val stepY = bh / (Board.ROWS - 1).toFloat()
+
+        var y = 0
+        while (y < bh) {
+            val row = y * bw
+            val ny = (y / stepY).roundToInt().coerceIn(0, Board.ROWS - 1)
+            var x = 0
+            while (x < bw) {
+                val p = px[row + x]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                if (g - r >= MARK_G_R && g - b >= MARK_G_B && g >= MARK_G_MIN) {
+                    val nx = (x / stepX).roundToInt().coerceIn(0, Board.COLS - 1)
+                    out[Board.index(nx, ny)]++
+                }
+                x += 2
+            }
+            y += 2
+        }
+        return out
+    }
+
+    /**
      * 比较两帧，找出变化的格子。
      *
      * 悬浮层可见时抓到的帧里包含我们自己的标注和箭头，但只要它们在这两帧
