@@ -191,7 +191,8 @@ class SettingsActivity : Activity() {
         }
         liveSwitch.bind(
             "实时标注",
-            "走子后自动把标注跟过去；需常驻抓屏，耗电更高、也更易被游戏感知",
+            "走子后自动把标注跟过去；需一直录屏，耗电/发热更高，" +
+                "也更容易被游戏检测到录屏或辅助",
             settings.liveLabels,
         ) { checked ->
             if (!syncing) persist { it.copy(liveLabels = checked) }
