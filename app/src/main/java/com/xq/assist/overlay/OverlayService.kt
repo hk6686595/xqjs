@@ -1003,6 +1003,9 @@ class OverlayService : Service() {
             source = source,
             changed = true,
             sideToMove = snapshot.sideToMove,
+            leftCells = left,
+            arrivedCells = arrived,
+            changedCells = changed,
         )
         if (located == null || located.moves.isEmpty()) {
             // 这一帧还解释不了（动画中、弹窗、或帧太早）：先看整盘是否其实
@@ -1015,7 +1018,11 @@ class OverlayService : Service() {
                 liveFirstMismatchAt = 0L
                 return
             }
-            Log.i(TAG, "live pending score=$best changed=${changed.size}")
+            Log.i(
+                TAG,
+                "live pending score=$best side=${snapshot.sideToMove} " +
+                    "changed=${changed.size} left=${left.size} arrived=${arrived.size}",
+            )
             if (liveFirstMismatchAt == 0L) liveFirstMismatchAt = now
             maybePauseLive(now)
             return
@@ -1044,6 +1051,7 @@ class OverlayService : Service() {
             TAG,
             "live update moves=${moves.size} " +
                 "score=${String.format(java.util.Locale.US, "%.3f", located.score)}" +
+                (if (located.rescued) " (hint)" else "") +
                 if (moves.size >= 3) " (追上 ${moves.size} 手)" else "",
         )
         // 一次追上多手时给个提示：用户会看到标注「跳着」更新，

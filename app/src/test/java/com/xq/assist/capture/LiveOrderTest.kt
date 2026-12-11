@@ -84,4 +84,50 @@ class LiveOrderTest {
         assertEquals("还原出的局面必须与抓帧一致", after, replay)
         assertTrue("整盘分应达到接受线", located.score >= 0.60f)
     }
+
+    @Test
+    fun `起点被高亮十字误判为有子时，帧差救援仍能接受这一步`() {
+        val before = Board.initial()
+        val move = Move.of(1, 9, 2, 7)
+        val after = Rules.makeMove(before, move)
+
+        // 模拟游戏在起点画了十字高亮：绝对占用被误判成「还有子」，
+        // 正常搜索会因起点剪枝跳过这一步；帧差明确知道这里空了。
+        val cells = arrayOfNulls<PixelProbe.CellProbe>(Board.SIZE)
+        for (i in 0 until Board.SIZE) {
+            cells[i] = when {
+                i == move.from -> PixelProbe.CellProbe(
+                    0.5f, 0.5f, 0f, 0f,
+                    FloatArray(32) { k -> if (k % 2 == 0) 1f else 0f },
+                )
+                else -> {
+                    val piece = after.at(i)
+                    if (piece == Pieces.EMPTY) {
+                        PixelProbe.CellProbe(0f, 0f, 0f, 0f, FloatArray(32))
+                    } else {
+                        PixelProbe.CellProbe(
+                            0.5f, 0.5f, warm(piece), 0f, signature(piece),
+                        )
+                    }
+                }
+            }
+        }
+
+        val located = LiveTracker.locate(
+            board = before,
+            flipped = false,
+            probe = PixelProbe.FrameProbe(cells),
+            refs = refsOf(before),
+            source = GameSource.TIAN_TIAN,
+            changed = true,
+            sideToMove = Pieces.RED,
+            leftCells = setOf(move.from),
+            arrivedCells = setOf(move.to),
+            changedCells = setOf(move.from, move.to),
+        )
+
+        assertNotNull("帧差已指出起点空了、落点有子，应该接受这一步", located)
+        assertEquals("应正好解释这一步", listOf(move), located!!.moves)
+        assertTrue("这一步应走救援路径", located.rescued)
+    }
 }

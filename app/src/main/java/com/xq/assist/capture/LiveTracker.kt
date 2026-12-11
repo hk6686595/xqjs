@@ -78,6 +78,17 @@ object LiveTracker {
     /** 贪心每层至少要达到的整盘分，避免把噪声当成着法一路串下去。 */
     private const val CATCHUP_MIN_STEP_SCORE = 0.55f
 
+    /**
+     * 帧差救援的最低增益与绝对分。
+     *
+     * 正常判定要求整盘分 ≥ [MATCH_ACCEPT]，但游戏高亮/落点字形差异会把
+     * 一步正确着法压到 0.5 左右；此时只要帧差明确指出「哪些格空了、哪些格
+     * 落了子」，就该按画面证据接受，而不是等 4 秒暂停。增益要求保证这一步
+     * 确实让整盘更吻合，绝对分兜住纯噪声。
+     */
+    private const val RESCUE_MIN_GAIN = 0.03f
+    private const val RESCUE_ABS_MIN = 0.25f
+
     /** 一枚棋子的参考：字形指纹 + 字色暖度（区分红黑同形字）。 */
     class Ref(val shape: FloatArray, val warm: Float)
 
@@ -120,7 +131,12 @@ object LiveTracker {
     private const val MAX_REFS_PER_CODE = 3
 
     /** 判定结果：这一帧相对 [board] 发生了哪些着法；空列表表示没走子。 */
-    class Located(val moves: List<Move>, val score: Float)
+    class Located(
+        val moves: List<Move>,
+        val score: Float,
+        /** true = 正常整盘分没达标，按帧差格子的救援路径接受。 */
+        val rescued: Boolean = false,
+    )
 
     /** 规范化格子 → 屏幕显示格子（翻转视角时 180° 映射）。 */
     fun toDisplay(index: Int, flipped: Boolean): Int {
@@ -155,6 +171,9 @@ object LiveTracker {
      *   对手很快回应时，一帧里会同时出现两步；如果允许双方都当第一步，
      *   「先你后对手」与「先对手后你」会得到完全相同的最终棋盘和整盘分，
      *   [MARGIN_MIN] 会把唯一正确的解释当成「分不清」而拒绝，跟踪从此卡死。
+     * @param leftCells / [arrivedCells] / [changedCells] 帧差定位到的格子
+     *   （规范化棋盘坐标）：起点空了 / 落点有子 / 指纹变化。正常判定因高亮
+     *   或落点字形差异被卡住时，用这些画面证据做救援。
      * @return 最佳解释；无法确定时返回 null（调用方应等下一帧）
      */
     fun locate(
@@ -165,6 +184,9 @@ object LiveTracker {
         source: GameSource,
         changed: Boolean,
         sideToMove: Int = -1,
+        leftCells: Set<Int> = emptySet(),
+        arrivedCells: Set<Int> = emptySet(),
+        changedCells: Set<Int> = emptySet(),
     ): Located? {
         val strictSides = when (sideToMove) {
             Pieces.RED, Pieces.BLACK -> intArrayOf(sideToMove)
@@ -173,6 +195,7 @@ object LiveTracker {
         if (strictSides != null) {
             val strict = locateInternal(
                 board, flipped, probe, refs, source, changed, strictSides,
+                leftCells, arrivedCells, changedCells,
             )
             if (strict != null) return strict
         }
@@ -181,6 +204,7 @@ object LiveTracker {
         return locateInternal(
             board, flipped, probe, refs, source, changed,
             intArrayOf(Pieces.RED, Pieces.BLACK),
+            leftCells, arrivedCells, changedCells,
         )
     }
 
@@ -192,6 +216,9 @@ object LiveTracker {
         source: GameSource,
         changed: Boolean,
         firstSides: IntArray,
+        leftCells: Set<Int>,
+        arrivedCells: Set<Int>,
+        changedCells: Set<Int>,
     ): Located? {
         val evaluator = Evaluator(board, probe, refs, source, flipped)
         val base = evaluator.value()
@@ -266,10 +293,94 @@ object LiveTracker {
             }
         }
 
+        val accepted = best.isNotEmpty() &&
+            bestScore >= MATCH_ACCEPT &&
+            bestScore - second >= MARGIN_MIN
+        if (accepted) return Located(best, bestScore)
+
+        // 正常整盘判定被高亮/落点字形卡住：用帧差格子的画面证据救援。
+        return rescueFromHints(
+            board, probe, refs, source, flipped, firstSides,
+            leftCells, arrivedCells, changedCells, base,
+        )
+    }
+
+    /**
+     * 帧差救援：正常整盘分没达标时，只在「画面明确空出来的起点」和
+     * 「画面明确有子的落点」里找合法着法。
+     *
+     * 为什么需要：游戏的最后一步高亮（起点十字、落点圆环）会让同一枚
+     * 棋子的字形指纹变化，正确着法的整盘分被压到 0.5 左右，达不到
+     * [MATCH_ACCEPT]；但「哪格空了、哪格有子」是直接看到的，比字形更硬。
+     * 这里只接受让整盘分相对 [base] 不明显变差的候选；起点已被帧差确认
+     * 空出来时允许极小的回落（绝对占用判断可能被高亮误导）。
+     */
+    private fun rescueFromHints(
+        board: Board,
+        probe: PixelProbe.FrameProbe,
+        refs: Refs,
+        source: GameSource,
+        flipped: Boolean,
+        firstSides: IntArray,
+        leftCells: Set<Int>,
+        arrivedCells: Set<Int>,
+        changedCells: Set<Int>,
+        base: Float,
+    ): Located? {
+        if (leftCells.isEmpty() && arrivedCells.isEmpty() && changedCells.isEmpty()) {
+            return null
+        }
+        fun fromHinted(index: Int): Boolean =
+            index in leftCells || index in changedCells
+
+        fun toHinted(index: Int): Boolean =
+            index in arrivedCells || index in changedCells
+
+        val evaluator = Evaluator(board, probe, refs, source, flipped)
+        var bestScore = -2f
+        var best: List<Move> = emptyList()
+
+        // 一层：起点/落点都必须有画面变化的证据。快速两步时先接受其中
+        // 一步，下一帧再接受另一步，标注最多慢 100ms，不会整盘卡死。
+        for (side in firstSides) {
+            for (move in Rules.genLegalMoves(board, side)) {
+                if (!fromHinted(move.from)) continue
+                if (!toHinted(move.to)) continue
+                val value = evaluator.after(move)
+                if (value > bestScore) {
+                    bestScore = value
+                    best = listOf(move)
+                }
+            }
+        }
+
+        // 两层：对手很快回应时，一步救援会因另一步未解释而分数不够，
+        // 这里按同一组帧差格子把两步一起解释。
+        for (side in firstSides) {
+            val opponent = Pieces.otherSide(side)
+            for (first in Rules.genLegalMoves(board, side)) {
+                if (!fromHinted(first.from)) continue
+                if (!toHinted(first.to)) continue
+                val middle = Rules.makeMove(board, first)
+                for (second in Rules.genLegalMoves(middle, opponent)) {
+                    if (!fromHinted(second.from)) continue
+                    if (!toHinted(second.to)) continue
+                    val value = evaluator.valueAfter(board, listOf(first, second))
+                    if (value > bestScore) {
+                        bestScore = value
+                        best = listOf(first, second)
+                    }
+                }
+            }
+        }
+
         if (best.isEmpty()) return null
-        if (bestScore < MATCH_ACCEPT) return null
-        if (bestScore - second < MARGIN_MIN) return null
-        return Located(best, bestScore)
+        // 起点被帧差确认「空出来」时，绝对占用可能把起点十字误判成棋子；
+        // 此时允许整盘分比 base 略低，否则要求明确提升。
+        val minGain = if (best.first().from in leftCells) -0.05f else RESCUE_MIN_GAIN
+        if (bestScore < base + minGain) return null
+        if (bestScore < RESCUE_ABS_MIN) return null
+        return Located(best, bestScore, rescued = true)
     }
 
     /**
