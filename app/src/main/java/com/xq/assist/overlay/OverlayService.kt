@@ -1002,6 +1002,7 @@ class OverlayService : Service() {
             refs = refs,
             source = source,
             changed = true,
+            sideToMove = snapshot.sideToMove,
         )
         if (located == null || located.moves.isEmpty()) {
             // 这一帧还解释不了（动画中、弹窗、或帧太早）：先看整盘是否其实

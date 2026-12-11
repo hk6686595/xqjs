@@ -151,6 +151,10 @@ object LiveTracker {
      * 判断这一帧对应的是哪一种局面。
      *
      * @param changed 本帧相对当前局面是否有可见变化；false 时直接返回「没走子」
+     * @param sideToMove 当前局面的轮走方；已知时**第一步只能由它走**。
+     *   对手很快回应时，一帧里会同时出现两步；如果允许双方都当第一步，
+     *   「先你后对手」与「先对手后你」会得到完全相同的最终棋盘和整盘分，
+     *   [MARGIN_MIN] 会把唯一正确的解释当成「分不清」而拒绝，跟踪从此卡死。
      * @return 最佳解释；无法确定时返回 null（调用方应等下一帧）
      */
     fun locate(
@@ -160,6 +164,34 @@ object LiveTracker {
         refs: Refs,
         source: GameSource,
         changed: Boolean,
+        sideToMove: Int = -1,
+    ): Located? {
+        val strictSides = when (sideToMove) {
+            Pieces.RED, Pieces.BLACK -> intArrayOf(sideToMove)
+            else -> null
+        }
+        if (strictSides != null) {
+            val strict = locateInternal(
+                board, flipped, probe, refs, source, changed, strictSides,
+            )
+            if (strict != null) return strict
+        }
+        // 轮走方推断错误时仍退回「双方都试」的旧兜底，避免一个错误的轮走方
+        // 把整盘跟踪直接卡死。
+        return locateInternal(
+            board, flipped, probe, refs, source, changed,
+            intArrayOf(Pieces.RED, Pieces.BLACK),
+        )
+    }
+
+    private fun locateInternal(
+        board: Board,
+        flipped: Boolean,
+        probe: PixelProbe.FrameProbe,
+        refs: Refs,
+        source: GameSource,
+        changed: Boolean,
+        firstSides: IntArray,
     ): Located? {
         val evaluator = Evaluator(board, probe, refs, source, flipped)
         val base = evaluator.value()
@@ -169,8 +201,9 @@ object LiveTracker {
         var best: List<Move> = emptyList()
         var second = -2f
 
-        // 一层：任何一方的一步。起点在画面上仍然有子说明这一步没发生，跳过。
-        for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+        // 一层：只考虑轮走方（未知时双方都试）。起点在画面上仍然有子说明
+        // 这一步没发生，跳过。
+        for (side in firstSides) {
             for (move in Rules.genLegalMoves(board, side)) {
                 if (evaluator.occupiedOnScreenAt(move.from)) continue
                 val value = evaluator.after(move)
@@ -185,12 +218,12 @@ object LiveTracker {
         }
 
         // 一层不够才试两层（连抓两帧跨了两步、或对手已经连着走完）。
-        // 两层只在「一层已经见过线路、但要求更高把握」时使用，且硬性限时，
-        // 绝不把实时跟踪卡在这上面。
+        // 第一步仍必须由轮走方走，第二步由对手走；两层只在「一层已经见过
+        // 线路、但要求更高把握」时使用，且硬性限时，绝不把实时跟踪卡在这上面。
         if (bestScore < MATCH_ACCEPT || bestScore - second < MARGIN_MIN) {
             val deadline = System.nanoTime() + TWO_PLY_TIME_NS
             var budget = TWO_PLY_BUDGET
-            for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+            for (side in firstSides) {
                 val opponent = Pieces.otherSide(side)
                 for (first in Rules.genLegalMoves(board, side)) {
                     if (budget <= 0 || System.nanoTime() >= deadline) break
@@ -214,7 +247,7 @@ object LiveTracker {
         // 两层仍解释不了：多半是切出去又回来、或开局快走了好几手。用三层
         // 兜一次，让跟踪自己追上，而不是让用户点「分」重新识别。
         if (bestScore < MATCH_ACCEPT || bestScore - second < MARGIN_MIN) {
-            val three = searchThreePly(evaluator, board)
+            val three = searchThreePly(evaluator, board, firstSides)
             if (three != null && three.value > bestScore) {
                 second = maxOf(second, bestScore)
                 bestScore = three.value
@@ -225,7 +258,7 @@ object LiveTracker {
         // 三层还追不上（对手快走 / 切走较久）：逐层贪心继续往前推。
         // 这是「偶尔标注跟不上」最直接的解法——以前只能等 4 秒暂停再点「分」。
         if (bestScore < MATCH_ACCEPT || bestScore - second < MARGIN_MIN) {
-            val catchUp = catchUpGreedy(board, refs, probe, source, flipped)
+            val catchUp = catchUpGreedy(board, refs, probe, source, flipped, firstSides)
             if (catchUp != null && catchUp.value > bestScore) {
                 second = maxOf(second, bestScore)
                 bestScore = catchUp.value
@@ -254,11 +287,15 @@ object LiveTracker {
         probe: PixelProbe.FrameProbe,
         source: GameSource,
         flipped: Boolean,
+        firstSides: IntArray,
     ): Evaluator.TwoPly? {
         val deadline = System.nanoTime() + CATCHUP_TIME_NS
         val moves = ArrayList<Move>(CATCHUP_MAX_PLIES)
         var current = board
         var lastStepScore = -2f
+        // 已知轮走方时严格交替：两层/多层序列的最后一步决定下一步该谁走，
+        // 让双方都能当「当前层」会推出「同方连走」的非法序列，把轮走方带偏。
+        var side = if (firstSides.size == 1) firstSides[0] else -1
 
         for (step in 0 until CATCHUP_MAX_PLIES) {
             if (System.nanoTime() >= deadline) break
@@ -267,8 +304,13 @@ object LiveTracker {
 
             var stepBest: Move? = null
             var stepValue = -2f
-            for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
-                for (move in Rules.genLegalMoves(current, side)) {
+            val sides = if (side == -1) {
+                intArrayOf(Pieces.RED, Pieces.BLACK)
+            } else {
+                intArrayOf(side)
+            }
+            for (s in sides) {
+                for (move in Rules.genLegalMoves(current, s)) {
                     // 起点画面上还有子 → 这一步还没发生；落点画面上没子 →
                     // 这一步不可能发生。两条强剪枝，与单层搜索一致。
                     if (evaluator.occupiedOnScreenAt(move.from)) continue
@@ -286,6 +328,7 @@ object LiveTracker {
             moves.add(move)
             lastStepScore = stepValue
             current = Rules.makeMove(current, move)
+            if (side != -1) side = Pieces.otherSide(side)
         }
 
         if (moves.isEmpty()) return null
@@ -305,6 +348,7 @@ object LiveTracker {
     private fun searchThreePly(
         evaluator: Evaluator,
         board: Board,
+        firstSides: IntArray,
     ): Evaluator.TwoPly? {
         val deadline = System.nanoTime() + THREE_PLY_TIME_NS
         var budget = THREE_PLY_BUDGET
@@ -314,7 +358,7 @@ object LiveTracker {
         fun tooSlow(): Boolean =
             budget <= 0 || System.nanoTime() >= deadline
 
-        outer@ for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+        outer@ for (side in firstSides) {
             val side2 = Pieces.otherSide(side)
             for (first in Rules.genLegalMoves(board, side)) {
                 if (tooSlow()) break@outer
