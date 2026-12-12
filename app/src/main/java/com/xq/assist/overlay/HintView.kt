@@ -61,7 +61,10 @@ class HintView(context: Context) : View(context) {
      * 实时识别抓帧前把棋盘上的箭头/圆圈/标注临时藏起来，信息卡保留。
      * 只影响绘制，不清数据；识别完还能原样恢复。
      */
+    @Volatile
     private var boardOverlayHidden = false
+
+    val isBoardOverlayVisible: Boolean get() = !boardOverlayHidden
 
     /** 微调模式：只画网格与角点，供用户拖动对齐。 */
     var editing: Boolean = false

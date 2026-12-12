@@ -43,6 +43,8 @@ import com.xq.assist.engine.EngineProgress
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.engine.TrackingMode
 import com.xq.assist.engine.Uci
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import com.xq.assist.service.ScreenCaptureService
 import com.xq.assist.ui.SetupActivity
 import kotlin.math.abs
@@ -1504,6 +1506,32 @@ class OverlayService : Service() {
         Log.i(TAG, "recognition stopped")
     }
 
+    /**
+     * 识别线程上切换悬浮层棋盘图层必须回主线程（View 只能在创建它的线程
+     * 上 invalidate）。隐藏后还要等这一帧真正合成，否则抓到的仍是带箭头/
+     * 标注的旧帧；恢复则可以异步，下一次重绘即可。
+     */
+    private fun setHintBoardOverlay(visible: Boolean) {
+        val view = hintView ?: return
+        if (visible == view.isBoardOverlayVisible) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            view.setBoardOverlayVisible(visible)
+            return
+        }
+        if (!visible) {
+            val latch = CountDownLatch(1)
+            main.post {
+                hintView?.setBoardOverlayVisible(false)
+                hintView?.postOnAnimation { latch.countDown() }
+            }
+            runCatching { latch.await(300, TimeUnit.MILLISECONDS) }
+            // MediaProjection 合成/编码还有一帧左右延迟
+            runCatching { Thread.sleep(60) }
+        } else {
+            main.post { hintView?.setBoardOverlayVisible(true) }
+        }
+    }
+
     private val recognitionTick = object : Runnable {
         override fun run() {
             if (!recognitionRunning) return
@@ -1557,7 +1585,7 @@ class OverlayService : Service() {
         // 信息卡保留；识别完立刻恢复。轮走/局面每秒都会刷新，不再依赖两帧
         // 指纹差——它会被我们自己画在起点/落点上的深色箭头干扰。
         val hadHint = overlayExtra && autoAnalysisKey != null
-        hintView?.setBoardOverlayVisible(false)
+        setHintBoardOverlay(false)
         try {
         val frame = captureStableFrame(capture, candidates.first()) ?: run {
             setRecognitionInfo(listOf("等待画面稳定…"))
@@ -1695,9 +1723,9 @@ class OverlayService : Service() {
         }
         return settings.recognitionIntervalMs
         } finally {
-            // 抓帧结束立即恢复提示图层；局面/轮走变了的话，后续的
+            // 抓帧结束恢复提示图层；局面/轮走变了的话，后续的
             // maybeAutoAnalyse/clearRecognitionHint 会覆盖成新内容。
-            if (hadHint) hintView?.setBoardOverlayVisible(true)
+            if (hadHint) setHintBoardOverlay(true)
         }
     }
 
