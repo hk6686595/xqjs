@@ -1684,6 +1684,20 @@ class OverlayService : Service() {
             return 1000L
         }
 
+        // 吃子动画重影闸门：移动中的棋子会被识别成第二枚同形子（两个马、
+        // 三个车等），子力超量的局面不是真实状态，不能提交基线或推轮次，
+        // 否则差分/兜底会把幽灵子当真实走子，轮次判反并锁死。短周期重看，
+        // 等动画结束、重影消失。
+        if (TurnFallback.hasAnimationGhost(result.board)) {
+            Log.i(
+                TAG,
+                "recognition animation-ghost pieces=${result.occupied().size} " +
+                    "prevTurn=$lastTurnSide",
+            )
+            pendingStableBoard = null
+            return 250L
+        }
+
         // 时间稳定性闸门：吃子动画/颜色聚类抖动会产生子数跳变的中间帧，
         // 任何单帧差分（高亮/infer/子数兜底）在这种帧上都不可靠，旧逻辑
         // 正是拿这种帧翻转/锁死了轮次。连续两次识别出同一局面才认为动画

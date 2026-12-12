@@ -14,6 +14,37 @@ package com.xq.assist.core
  */
 object TurnFallback {
 
+    /**
+     * 吃子动画重影检测：移动中的棋子会在插值位置被识别成第二枚同形子，
+     * 表现为同一方同兵种超过象棋天然数量上限（例如两个马、三个车）。
+     * 这种局面不是真实对局状态，不能提交基线或推轮次，否则差分/兜底会
+     * 把幽灵子当成真实走子，轮次判反并锁死。
+     *
+     * 上限取宽松的天然最大值；正常对局（含升变不存在）永远不会超过。
+     * 兵卒未过河/过河都不升变，上限 5；王每方恰好 1。
+     */
+    fun hasAnimationGhost(board: Board): Boolean {
+        val counts = HashMap<Int, Int>()
+        for (i in 0 until Board.SIZE) {
+            val p = board.at(i)
+            if (p == Pieces.EMPTY) continue
+            val key = Pieces.sideOf(p) * 16 + Pieces.typeOf(p)
+            counts[key] = (counts[key] ?: 0) + 1
+        }
+        for ((key, n) in counts) {
+            val kind = key % 16
+            val limit = when (kind) {
+                Pieces.KING -> 1
+                Pieces.ADVISOR, Pieces.ELEPHANT, Pieces.HORSE,
+                Pieces.ROOK, Pieces.CANNON -> 2
+                Pieces.PAWN -> 5
+                else -> 9
+            }
+            if (n > limit) return true
+        }
+        return false
+    }
+
     fun afterUnrecognizedChange(
         before: Board,
         after: Board,

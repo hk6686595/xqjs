@@ -122,6 +122,24 @@ class TurnFallbackTest {
     }
 
     @Test
+    fun `吃子动画重影两个马被判为幽灵帧`() {
+        // 红方两个马（天然上限 2，正常），黑方动画重影出第三个马 -> 超量。
+        val redHorse = Pieces.pieceOf(Pieces.RED, Pieces.HORSE)
+        val blackHorse = Pieces.pieceOf(Pieces.BLACK, Pieces.HORSE)
+        val normal = board(
+            Triple(1, 2, redHorse), Triple(7, 2, redHorse),
+            Triple(1, 7, blackHorse), Triple(7, 7, blackHorse),
+        )
+        assertEquals(false, TurnFallback.hasAnimationGhost(normal))
+        val ghost = board(
+            Triple(1, 2, redHorse), Triple(7, 2, redHorse),
+            Triple(1, 7, blackHorse), Triple(7, 7, blackHorse),
+            Triple(4, 5, blackHorse), // 插值位置的重影
+        )
+        assertEquals(true, TurnFallback.hasAnimationGhost(ghost))
+    }
+
+    @Test
     fun `局面未变时维持轮走`() {
         val before = board(Triple(0, 0, redRook))
         assertEquals(
