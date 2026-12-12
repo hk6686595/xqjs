@@ -128,9 +128,9 @@ object PixelProbe {
      * RGB(64,138,108)～(87,133,102)：绿通道明显高于红、蓝；而悬浮层的
      * PV 箭头偏浅青（R>110，G−R<40），会被这组阈值排除。
      */
-    private const val MARK_G_R = 40
-    private const val MARK_G_B = 15
-    private const val MARK_G_MIN = 115
+    private const val MARK_G_R = 28
+    private const val MARK_G_B = 8
+    private const val MARK_G_MIN = 95
 
     /** 一个交叉点至少命中多少标记像素才认为是高亮标记（2px 步进扫描）。 */
     const val MARK_MIN_PIXELS = 18
@@ -159,6 +159,10 @@ object PixelProbe {
         val stepX = bw / (Board.COLS - 1).toFloat()
         val stepY = bh / (Board.ROWS - 1).toFloat()
 
+        // 每格最绿像素的 G-R：高亮十字/圆圈即使被压缩偏色，
+        // 在它所在格里 G-R 也应明显高于木纹背景（背景 G-R≈-40）。
+        // 阈值扫描零命中时用这个相对信号兜底，而不是直接放弃。
+        val bestGr = IntArray(Board.SIZE) { Int.MIN_VALUE }
         var y = 0
         while (y < bh) {
             val row = y * bw
@@ -169,13 +173,26 @@ object PixelProbe {
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
-                if (g - r >= MARK_G_R && g - b >= MARK_G_B && g >= MARK_G_MIN) {
-                    val nx = (x / stepX).roundToInt().coerceIn(0, Board.COLS - 1)
-                    out[Board.index(nx, ny)]++
+                val nx = (x / stepX).roundToInt().coerceIn(0, Board.COLS - 1)
+                val idx = Board.index(nx, ny)
+                val gr = g - r
+                if (gr > bestGr[idx]) bestGr[idx] = gr
+                if (gr >= MARK_G_R && g - b >= MARK_G_B && g >= MARK_G_MIN) {
+                    out[idx]++
                 }
                 x += 2
             }
             y += 2
+        }
+
+        // 绝对阈值零命中：退回相对绿。前两名格子（按最绿像素）直接当作
+        // 标记格计数，避免游戏高亮偏色/偏暗时整层失效。
+        if (out.all { it == 0 }) {
+            val order = (0 until Board.SIZE).sortedByDescending { bestGr[it] }
+            for (i in 0 until minOf(2, order.size)) {
+                val idx = order[i]
+                if (bestGr[idx] >= 6) out[idx] = MARK_MIN_PIXELS
+            }
         }
         return out
     }
