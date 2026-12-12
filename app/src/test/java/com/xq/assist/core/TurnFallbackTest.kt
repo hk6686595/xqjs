@@ -140,6 +140,36 @@ class TurnFallbackTest {
     }
 
     @Test
+    fun `子数异常增加的重影帧不翻转轮次`() {
+        // 25 -> 28：动画重影/误检多出子，没有可靠走子证据，维持上一轮次。
+        val before = board(Triple(0, 0, redRook), Triple(0, 1, blackPawn))
+        val ghost = board(
+            Triple(0, 0, redRook), Triple(0, 1, blackPawn),
+            Triple(1, 2, blackRook), Triple(2, 3, blackRook),
+            Triple(3, 4, blackRook),
+        )
+        assertEquals(
+            Pieces.RED,
+            TurnFallback.afterUnrecognizedChange(before, ghost, Pieces.RED),
+        )
+    }
+
+    @Test
+    fun `一帧骤减多子的抖动帧不翻转轮次`() {
+        // 28 -> 25：一帧少 3 子，不可能是一步吃子，维持上一轮次。
+        val many = board(
+            Triple(0, 0, redRook), Triple(0, 1, blackPawn),
+            Triple(1, 2, blackRook), Triple(2, 3, blackRook),
+            Triple(3, 4, blackRook),
+        )
+        val few = board(Triple(0, 0, redRook), Triple(0, 1, blackPawn))
+        assertEquals(
+            Pieces.BLACK,
+            TurnFallback.afterUnrecognizedChange(many, few, Pieces.BLACK),
+        )
+    }
+
+    @Test
     fun `局面未变时维持轮走`() {
         val before = board(Triple(0, 0, redRook))
         assertEquals(

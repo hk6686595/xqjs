@@ -1730,8 +1730,13 @@ class OverlayService : Service() {
                 lastMoveText = Notation.notate(b, m)
                 b = Rules.makeMove(b, m)
             }
-            val firstSide = Pieces.sideOf(prev.at(moves.first().from))
-            val lastMover = if (moves.size % 2 == 1) firstSide else Pieces.otherSide(firstSide)
+            // 走子方以终局落点上的存活棋子阵营为准（吃子后该子就在落点），
+            // 不依赖记谱/起点棋子/奇偶——翻转视角与双方兜底时那些会反。
+            val lastMover = moverFromLanding(result.board, moves.last())
+                ?: run {
+                    val firstSide = Pieces.sideOf(prev.at(moves.first().from))
+                    if (moves.size % 2 == 1) firstSide else Pieces.otherSide(firstSide)
+                }
             trackedTurn = Pieces.otherSide(lastMover)
             turnSource = "probe"
         } else if (markerHit != null) {
@@ -1762,12 +1767,11 @@ class OverlayService : Service() {
                     lastMoveText = Notation.notate(b, m)
                     b = Rules.makeMove(b, m)
                 }
-                val firstSide = Pieces.sideOf(prev.at(moves.first().from))
-                val lastMover = if (moves.size % 2 == 1) {
-                    firstSide
-                } else {
-                    Pieces.otherSide(firstSide)
-                }
+                val lastMover = moverFromLanding(result.board, moves.last())
+                    ?: run {
+                        val firstSide = Pieces.sideOf(prev.at(moves.first().from))
+                        if (moves.size % 2 == 1) firstSide else Pieces.otherSide(firstSide)
+                    }
                 trackedTurn = Pieces.otherSide(lastMover)
                 turnSource = "infer"
             } else {
@@ -1877,6 +1881,19 @@ class OverlayService : Service() {
             if (!isShowing) return@post
             hintView?.setInfo(lines, side, orange)
         }
+    }
+
+    /**
+     * 从终局落点格读最后一步的走子方。
+     *
+     * 吃子/落定后，移动的那枚棋子一定在最后一步的 `to` 格上（被吃子已消失），
+     * 所以该格当前棋子的阵营就是走子方。这比按起点棋子、记谱或步数奇偶反推
+     * 更硬：翻转视角、一帧两步、双方兜底选到等价着法时后者都会反。
+     * 落点为空（动画中间帧/识别丢子）时返回 null，由调用方退回旧推断。
+     */
+    private fun moverFromLanding(finalBoard: Board, lastMove: Move): Int? {
+        val p = finalBoard.at(lastMove.to)
+        return if (p == Pieces.EMPTY) null else Pieces.sideOf(p)
     }
 
     /**

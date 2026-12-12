@@ -52,6 +52,14 @@ object TurnFallback {
     ): Int? {
         if (previousTurn == null) return null
 
+        // 子数异常跳变是吃子动画重影/识别抖动的强信号：真实一步吃子只让
+        // 总数 -1，绝不可能增加（25→28）或一帧骤减多子（28→25）。这种帧
+        // 没有可靠走子证据，维持上一轮次等稳定终局，绝不据此翻转。
+        val delta = after.pieceCount() - before.pieceCount()
+        if (delta > 0 || delta < -1) {
+            return previousTurn
+        }
+
         // before 有、after 空的格（离开）；after 有、before 空的格（新出现）。
         // 吃子落点 before 是对方子、after 是走子方子，两边都不算“离开/出现”，
         // 靠下面的同代码配对（走子方起点离开 ↔ 落点变色）识别。
