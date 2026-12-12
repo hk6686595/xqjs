@@ -47,6 +47,9 @@ class HintView(context: Context) : View(context) {
     var showCellLabels: Boolean = true
     var cellGuesses: List<CellGuess> = emptyList()
 
+    /** 对方回合的分析提示用橙色，和己方回合的青色区分开。 */
+    var orangeHint: Boolean = false
+
     /** 微调模式：只画网格与角点，供用户拖动对齐。 */
     var editing: Boolean = false
         set(value) {
@@ -164,6 +167,8 @@ class HintView(context: Context) : View(context) {
          * 调用又会把圆圈画偏回去 —— 所以缺省是保持，不是清空。
          */
         fit: YoloDetector.GridFit? = null,
+        /** 对方回合的提示：箭头/圆圈/评分用橙色。 */
+        orange: Boolean = false,
     ) {
         this.calibration = calibration
         this.flipped = flipped
@@ -173,6 +178,7 @@ class HintView(context: Context) : View(context) {
         this.notice = notice
         this.infoLines = infoLines
         this.sideText = sideText
+        this.orangeHint = orange
         // 定标修正只在识别成功时才有新值，其余调用沿用上一次
         if (fit != null) this.gridFit = fit
         // 传 null 表示「保留现有标注」，传空列表表示「清空」。
@@ -191,9 +197,10 @@ class HintView(context: Context) : View(context) {
     }
 
     /** 搜索过程中只更新右上角信息卡，不动棋盘上的箭头。 */
-    fun setInfo(lines: List<String>, sideText: String = "") {
+    fun setInfo(lines: List<String>, sideText: String = "", orange: Boolean = false) {
         this.infoLines = lines
         this.sideText = sideText
+        this.orangeHint = orange
         overlayDirty = lines.isNotEmpty() || this.bestMove != null
         invalidate()
     }
@@ -348,6 +355,8 @@ class HintView(context: Context) : View(context) {
             drawGridEditor(canvas)
             return
         }
+
+        applyHintTone()
 
         val cell = calibration?.let { cal ->
             val (cw, ch) = cal.cellSize(width, height)
@@ -546,6 +555,32 @@ class HintView(context: Context) : View(context) {
             }
         }
         return true
+    }
+
+    /**
+     * 对方回合的提示统一用橙色：箭头、圆圈、序号、评分都和己方回合的
+     * 青色区分。onDraw 每帧按当前 [orangeHint] 复位这些共享 Paint。
+     */
+    private fun applyHintTone() {
+        if (orangeHint) {
+            val main = Color.rgb(213, 126, 36)
+            val edge = Color.rgb(235, 162, 72)
+            arrowPaint.color = main
+            altPaint.color = Color.argb(150, 213, 126, 36)
+            glowPaint.color = Color.argb(62, 213, 126, 36)
+            ringPaint.color = edge
+            headPaint.color = main
+            badgePaint.color = edge
+            scorePaint.color = Color.rgb(255, 182, 96)
+        } else {
+            arrowPaint.color = Palette.ARROW_ON_IMAGE
+            altPaint.color = Color.argb(145, 46, 139, 112)
+            glowPaint.color = Color.argb(58, 46, 139, 112)
+            ringPaint.color = Palette.ARROW_EDGE
+            headPaint.color = Palette.ARROW_ON_IMAGE
+            badgePaint.color = Palette.ARROW_EDGE
+            scorePaint.color = Color.WHITE
+        }
     }
 
     private fun drawInfoPanel(canvas: Canvas, cell: Float) {

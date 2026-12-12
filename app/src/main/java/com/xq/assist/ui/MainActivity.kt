@@ -393,7 +393,7 @@ class MainActivity : Activity() {
         trackingNote.text = when (settings.trackingMode) {
             TrackingMode.RECOGNITION ->
                 "约 ${AnalysisSettings.recognitionIntervalLabel(settings.recognitionIntervalMs)}" +
-                    " 整盘重认；轮到我方自动提示，正常对局不用「分」"
+                    " 整盘重认；轮到我方自动提示，「敌」圆片可看对方最佳（橙色）"
             else ->
                 "100ms 像素跟随 + 游戏最后一步高亮；点「分」分析、长按微调"
         }

@@ -72,8 +72,8 @@ class OverlayService : Service() {
          */
         private const val LIVE_INTERVAL_MS = 100L
 
-        /** 「分」旁边并排的圆片数量：轮走方 / 棋子标注 / 切换引擎 / 暂停识别。 */
-        private const val CHIP_SLOTS = 4
+        /** 「分」旁边并排的圆片数量：轮走方 / 标注 / 引擎 / 暂停 / 对方提示。 */
+        private const val CHIP_SLOTS = 5
 
         /**
          * 按钮底色透明度：50%。
@@ -202,6 +202,13 @@ class OverlayService : Service() {
      */
     private var pauseChip: TextView? = null
     private var pauseChipParams: WindowManager.LayoutParams? = null
+
+    /**
+     * 「对方回合也提示」圆片：打开后用引擎算对方最佳着法，橙色显示。
+     * 只在实时识别模式显示（高亮跟随不做对方提示）。
+     */
+    private var opponentChip: TextView? = null
+    private var opponentChipParams: WindowManager.LayoutParams? = null
 
     /** 自动识别/提示是否被用户暂停。 */
     @Volatile
@@ -435,6 +442,7 @@ class OverlayService : Service() {
                     labelChip?.let { applyLabelChipLook(it, settings.showCellLabels) }
                     // 主界面也能切引擎，这里同步圆片文案，避免两处显示不一致。
                     engineChip?.let { applyEngineChipLook(it) }
+                    opponentChip?.let { applyOpponentChipLook(it) }
                     // 跟随方式/标注/自动分析可能刚改过，按最新设置重新起停；
                     // 模式切换时按钮位置也要重新吸附。
                     applyTrackingLayout()
@@ -604,6 +612,29 @@ class OverlayService : Service() {
         }
         manager.addView(pauseBtn, pp)
 
+        // 第五个圆片：对方回合也用引擎算对方最佳着法，橙色显示。
+        // 只在实时识别模式可见（高亮跟随模式不做对方提示）。
+        val opponentBtn = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setOnTouchListener(ChipDragTouch { toggleOpponentHints() })
+            applyOpponentChipLook(this)
+        }
+        val op = WindowManager.LayoutParams(
+            chipSize, chipSize,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = chipLeftFor(tp, 4)
+            y = chipTopFor(tp)
+        }
+        manager.addView(opponentBtn, op)
+
         hintView = hint
         hintParams = hp
         trigger = button
@@ -616,6 +647,8 @@ class OverlayService : Service() {
         engineChipParams = ep
         pauseChip = pauseBtn
         pauseChipParams = pp
+        opponentChip = opponentBtn
+        opponentChipParams = op
         isShowing = true
         overlayAttached = true
         overlayVisible = true
@@ -664,6 +697,7 @@ class OverlayService : Service() {
             labelChip?.let { runCatching { manager.removeView(it) } }
             engineChip?.let { runCatching { manager.removeView(it) } }
             pauseChip?.let { runCatching { manager.removeView(it) } }
+            opponentChip?.let { runCatching { manager.removeView(it) } }
         }
         hintView = null
         trigger = null
@@ -677,6 +711,8 @@ class OverlayService : Service() {
         engineChipParams = null
         pauseChip = null
         pauseChipParams = null
+        opponentChip = null
+        opponentChipParams = null
         isShowing = false
         overlayAttached = false
         overlayVisible = true
@@ -809,6 +845,11 @@ class OverlayService : Service() {
             val pp = pauseChipParams
             if (pp != null) runCatching { manager.addView(pc, pp) }
         }
+        val oc = opponentChip
+        if (oc != null && oc.parent == null && !oc.isAttachedToWindow) {
+            val op = opponentChipParams
+            if (op != null) runCatching { manager.addView(oc, op) }
+        }
         overlayAttached = ok
         if (ok) {
             applyOverlayVisibility()
@@ -847,6 +888,14 @@ class OverlayService : Service() {
         // 引擎圆片同样跟着收起：游戏切到后台时留一个孤零零的圆片没有意义。
         engineChip?.visibility = v
         pauseChip?.visibility = v
+        // 对方提示只在实时识别模式可用。
+        opponentChip?.visibility = if (
+            v == View.VISIBLE && settings.trackingMode == TrackingMode.RECOGNITION
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
     }
 
     private fun reattachAfterCapture(
@@ -874,6 +923,10 @@ class OverlayService : Service() {
         val pc = pauseChip
         if (pc != null && pc.parent == null && !pc.isAttachedToWindow) {
             pauseChipParams?.let { runCatching { manager.addView(pc, it) } }
+        }
+        val oc = opponentChip
+        if (oc != null && oc.parent == null && !oc.isAttachedToWindow) {
+            opponentChipParams?.let { runCatching { manager.addView(oc, it) } }
         }
         // 抓帧时摘过窗口，这里挂回去要同步状态，否则前台联动会以为还没挂。
         // addView 失败时 runCatching 会静默，因此按「视图已挂载」这一事实
@@ -1505,6 +1558,11 @@ class OverlayService : Service() {
         }
         val started = System.nanoTime()
         val recognized = recognizeBoardLoop(frame, det, candidates)
+        // 识别帧同时扫游戏「最后一步」高亮：落点上那枚棋子就是最后走子方，
+        // 轮次 = 它的对方。吃子/动画/反推失败都不影响这个确定性信号。
+        val markerTurn = recognized?.let {
+            turnFromGameHighlight(frame, it.second, it.first.board, it.first.flipped)
+        }
         frame.recycle()
         if (recognized == null) {
             setRecognitionInfo(listOf("识别不可靠", "请检查定标或画面"))
@@ -1536,38 +1594,42 @@ class OverlayService : Service() {
         val prev = lastRecognitionBoard
         var lastMoveText: String? = null
         var rebuilt = false
-        var trackedTurn = lastTurnSide ?: result.sideToMove
+        var trackedTurn = markerTurn ?: lastTurnSide ?: result.sideToMove
         if (prev != null) {
             val moves = MoveInference.infer(prev, result.board)
             if (moves == null) {
                 rebuilt = true
-                // 吃子动画/识别误差会让棋局变化无法反推成着法。此时不能信
-                // 识别器的静态 sideToMove；直接看棋盘变化里出现/离开的棋子
-                // 属于哪一方。吃子落点只按“新出现的棋子”归走子方。
-                trackedTurn = turnAfterUnrecognizedChange(
-                    prev, result.board, lastTurnSide,
-                ) ?: result.sideToMove
+                if (markerTurn == null) {
+                    // 吃子动画/识别误差会让棋局变化无法反推成着法。此时不能信
+                    // 识别器的静态 sideToMove；直接看棋盘变化里出现/离开的棋子
+                    // 属于哪一方。吃子落点只按“新出现的棋子”归走子方。
+                    trackedTurn = turnAfterUnrecognizedChange(
+                        prev, result.board, lastTurnSide,
+                    ) ?: result.sideToMove
+                }
             } else if (moves.isNotEmpty()) {
                 var b: Board = prev
                 for (m in moves) {
                     lastMoveText = Notation.notate(b, m)
                     b = Rules.makeMove(b, m)
                 }
-                // 轮次由实际走子推进：第一步的走子方 + 步数奇偶决定最后一步，
-                // 最后一步的对方就是现在该走的一方。你走完 → 轮到对方；
-                // 对方走完 → 轮到你。不再依赖识别器的静态 sideToMove。
-                val firstSide = Pieces.sideOf(prev.at(moves.first().from))
-                val lastMover = if (moves.size % 2 == 1) {
-                    firstSide
-                } else {
-                    Pieces.otherSide(firstSide)
+                if (markerTurn == null) {
+                    // 轮次由实际走子推进：第一步的走子方 + 步数奇偶决定最后一步，
+                    // 最后一步的对方就是现在该走的一方。
+                    val firstSide = Pieces.sideOf(prev.at(moves.first().from))
+                    val lastMover = if (moves.size % 2 == 1) {
+                        firstSide
+                    } else {
+                        Pieces.otherSide(firstSide)
+                    }
+                    trackedTurn = Pieces.otherSide(lastMover)
                 }
-                trackedTurn = Pieces.otherSide(lastMover)
             }
             // moves 为空：局面没变，沿用上一次的轮走方
-        } else {
+        } else if (markerTurn == null) {
             trackedTurn = result.sideToMove
         }
+        if (markerTurn != null) trackedTurn = markerTurn
         lastRecognitionBoard = result.board.copy()
         lastRecognizedMoveText = lastMoveText
         lastTurnSide = trackedTurn
@@ -1598,6 +1660,23 @@ class OverlayService : Service() {
             if (settings.autoAnalyze) {
                 maybeAutoAnalyse(result, cal, trackedTurn)
             }
+        } else if (settings.opponentHints) {
+            // 对方回合：如果开了「对方提示」，用引擎算对方最佳着法，橙色显示。
+            setRecognitionInfo(
+                listOf(
+                    "识别 ${lastRecognitionCostMs}ms · ${result.occupied().size} 子",
+                    change,
+                    "轮对方走 · 算对方最佳",
+                ),
+                "实时识别 · " + sideSummary(result, trackedTurn, perspective),
+                orange = true,
+            )
+            Log.i(
+                TAG,
+                "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
+                    "turn=false side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt opponentHint=true",
+            )
+            maybeAutoAnalyse(result, cal, trackedTurn, opponentHint = true)
         } else {
             // 对手回合：不显示卡片/箭头/标注，只在后台继续识别等轮到我方。
             clearRecognitionHint()
@@ -1610,10 +1689,14 @@ class OverlayService : Service() {
         return settings.recognitionIntervalMs
     }
 
-    private fun setRecognitionInfo(lines: List<String>, side: String = "实时识别") {
+    private fun setRecognitionInfo(
+        lines: List<String>,
+        side: String = "实时识别",
+        orange: Boolean = false,
+    ) {
         main.post {
             if (!isShowing) return@post
-            hintView?.setInfo(lines, side)
+            hintView?.setInfo(lines, side, orange)
         }
     }
 
@@ -1643,6 +1726,38 @@ class OverlayService : Service() {
         if (movers.size == 1) return Pieces.otherSide(movers.first())
         // 双方都动过：就是两步，轮次回到变化前该走的一方
         return previousTurn
+    }
+
+    /**
+     * 从游戏「最后一步」高亮读轮次。
+     *
+     * 两个绿色标记里，有棋子的那个是落点（两个都有子时取标记更多的圆环）；
+     * 落点上的棋子属于最后走子方，现在轮到的就是它的对方。这是确定性信号，
+     * 吃子/动画/识别器 sideToMove 偏差都不影响。
+     */
+    private fun turnFromGameHighlight(
+        bitmap: Bitmap,
+        calibration: Calibration,
+        board: Board,
+        flipped: Boolean,
+    ): Int? {
+        val markers = PixelProbe.scanHighlightMarkers(bitmap, calibration)
+        val cells = (0 until Board.SIZE)
+            .filter { markers[it] >= PixelProbe.MARK_MIN_PIXELS }
+            .sortedByDescending { markers[it] }
+            .take(2)
+        if (cells.size < 2) return null
+        val withPiece = cells.filter {
+            board.at(displayToBoard(it, flipped)) != Pieces.EMPTY
+        }
+        val dest = when {
+            withPiece.size == 1 -> withPiece.first()
+            withPiece.size == 2 -> cells.maxByOrNull { markers[it] } ?: return null
+            else -> return null
+        }
+        val piece = board.at(displayToBoard(dest, flipped))
+        if (piece == Pieces.EMPTY) return null
+        return Pieces.otherSide(Pieces.sideOf(piece))
     }
 
     /** 对手回合：清掉所有提示，不在每一步都弹卡片。 */
@@ -1909,15 +2024,24 @@ class OverlayService : Service() {
         recognition: Recognition,
         calibration: Calibration,
         sideToMove: Int = recognition.sideToMove,
+        opponentHint: Boolean = false,
     ) {
         if (trackingPaused) return
-        if (!settings.autoAnalyze) return
+        if (opponentHint) {
+            if (!settings.opponentHints) return
+        } else if (!settings.autoAnalyze) {
+            return
+        }
         if (settings.trackingMode == TrackingMode.HIGHLIGHT && !settings.liveLabels) return
         if (settings.trackingMode == TrackingMode.HIGHLIGHT && livePaused) return
         if (busy || editing || !isShowing || !overlayVisible) return
         val perspective = bottomSide(recognition)
-        // 只在「轮到我方（棋盘下方）」时出招；对方回合一律不给提示。
-        if (sideToMove != perspective) return
+        // 己方提示只在我方回合；对方提示只在对方回合。
+        if (opponentHint) {
+            if (sideToMove == perspective) return
+        } else if (sideToMove != perspective) {
+            return
+        }
         if (Fen.playableReason(recognition.board) != null) return
         if (!Rules.hasLegalMoves(recognition.board, sideToMove)) return
         if (!EngineHolder.isAvailable(this, settings.engineKind)) return
@@ -1928,7 +2052,7 @@ class OverlayService : Service() {
             autoAnalysisKey = key
             ++autoAnalysisToken
         }
-        Log.i(TAG, "auto analyse side=$sideToMove")
+        Log.i(TAG, "auto analyse side=$sideToMove opponent=$opponentHint")
 
         main.post {
             if (token != autoAnalysisToken || !isShowing || busy) return@post
@@ -1941,10 +2065,16 @@ class OverlayService : Service() {
                 emptyList(),
                 "",
                 null,
-                listOf("思考中…", "自动分析 · 我方执$who"),
-                sideSummary(recognition, sideToMove, perspective) + " · 自动",
+                if (opponentHint) {
+                    listOf("思考中… 对方最佳", "我方执$who")
+                } else {
+                    listOf("思考中…", "自动分析 · 我方执$who")
+                },
+                sideSummary(recognition, sideToMove, perspective) +
+                    if (opponentHint) " · 对方" else " · 自动",
                 cells = recognition.cells,
                 fit = recognition.gridFit,
+                orange = opponentHint,
             )
             if (settings.trackingMode == TrackingMode.RECOGNITION) {
                 startHintWatch(recognition, calibration)
@@ -1983,17 +2113,20 @@ class OverlayService : Service() {
                     overlayExtra = true
                     hintView?.setInfo(
                         listOf(
-                            "自动分析失败",
-                            autoError?.takeIf { it.isNotBlank() } ?: "点「分」识别兜底",
+                            if (opponentHint) "对方分析失败" else "自动分析失败",
+                            autoError?.takeIf { it.isNotBlank() } ?: "点「识」/「分」识别兜底",
                         ),
-                        sideSummary(recognition, sideToMove, perspective) + " · 自动",
+                        sideSummary(recognition, sideToMove, perspective) +
+                            if (opponentHint) " · 对方" else " · 自动",
+                        orange = opponentHint,
                     )
                     if (settings.trackingMode == TrackingMode.RECOGNITION) {
                         startHintWatch(recognition, calibration)
                     }
                 } else {
                     showAutoOutcome(
-                        recognition, calibration, outcome, perspective, token, sideToMove,
+                        recognition, calibration, outcome, perspective, token,
+                        sideToMove, opponentHint,
                     )
                 }
             }
@@ -2008,6 +2141,7 @@ class OverlayService : Service() {
         perspective: Int,
         token: Int,
         sideToMove: Int = recognition.sideToMove,
+        opponentHint: Boolean = false,
     ) {
         if (token != autoAnalysisToken) return
         var move = outcome.bestMove
@@ -2046,7 +2180,7 @@ class OverlayService : Service() {
                     }
                     if (isNotEmpty()) append(" · ")
                     append("${outcome.elapsedMs.toInt()}ms")
-                    append(" · 自动")
+                    append(if (opponentHint) " · 对方" else " · 自动")
                 },
             )
         }
@@ -2059,9 +2193,11 @@ class OverlayService : Service() {
             score,
             notice,
             infoLines,
-            sideSummary(recognition, sideToMove, perspective) + " · 自动",
+            sideSummary(recognition, sideToMove, perspective) +
+                if (opponentHint) " · 对方" else " · 自动",
             cells = recognition.cells,
             fit = recognition.gridFit,
+            orange = opponentHint,
         )
         if (settings.trackingMode == TrackingMode.RECOGNITION) {
             startHintWatch(recognition, calibration)
@@ -2180,6 +2316,7 @@ class OverlayService : Service() {
             if (removedLabel != null) runCatching { manager.removeView(removedLabel) }
             engineChip?.let { runCatching { manager.removeView(it) } }
             pauseChip?.let { runCatching { manager.removeView(it) } }
+            opponentChip?.let { runCatching { manager.removeView(it) } }
         }
         overlayExtra = false
 
@@ -2319,6 +2456,7 @@ class OverlayService : Service() {
             // 引擎圆片贴在屏幕左边缘，会压住棋盘左侧那几列，抓帧前必须一起摘掉。
             engineChip?.let { runCatching { manager.removeView(it) } }
             pauseChip?.let { runCatching { manager.removeView(it) } }
+            opponentChip?.let { runCatching { manager.removeView(it) } }
         }
         // 悬浮层已从合成里摘掉：这一帧是干净的，跟随可以恢复占位对比。
         overlayExtra = false
@@ -3070,6 +3208,41 @@ class OverlayService : Service() {
         Log.i(TAG, "tracking paused=$trackingPaused")
     }
 
+    /** 对方提示圆片：开 = 橙色，关 = 灰色。 */
+    private fun applyOpponentChipLook(chip: TextView) {
+        val on = settings.opponentHints
+        chip.text = "敌"
+        chip.setBackground(
+            circleBackground(
+                if (on) Color.rgb(213, 126, 36) else Color.rgb(52, 56, 54),
+            ),
+        )
+        chip.alpha = if (on) 1f else 0.72f
+    }
+
+    /** 开关「对方回合也提示」：对方最佳着法用橙色显示。 */
+    private fun toggleOpponentHints() {
+        settings = settings.copy(opponentHints = !settings.opponentHints)
+        SettingsStore.save(this, settings)
+        opponentChip?.let { applyOpponentChipLook(it) }
+        if (!settings.opponentHints && hintView?.orangeHint == true) {
+            // 当前屏幕上是对方提示：立即收起并停掉它的引擎
+            stopHintWatch()
+            hintView?.clearBoardOverlay()
+            hintView?.clearCard()
+            overlayExtra = false
+            cancelAutoAnalysis()
+        }
+        toast(
+            if (settings.opponentHints) {
+                "对方回合也提示：橙色"
+            } else {
+                "已关闭对方回合提示"
+            },
+        )
+        Log.i(TAG, "opponent hints=${settings.opponentHints}")
+    }
+
     private fun applyLabelChipLook(chip: TextView, on: Boolean) {
         chip.text = labelChipText(on)
         chip.setBackground(circleBackground(labelChipColor(on)))
@@ -3385,6 +3558,11 @@ class OverlayService : Service() {
             pp.y = chipTopFor(params)
             runCatching { pauseChip?.let { manager.updateViewLayout(it, pp) } }
         }
+        opponentChipParams?.let { op ->
+            op.x = chipLeftFor(params, 4)
+            op.y = chipTopFor(params)
+            runCatching { opponentChip?.let { manager.updateViewLayout(it, op) } }
+        }
     }
 
     /** 按跟子方式摆放悬浮按钮/圆片：实时识别放棋盘上方，高亮跟随保持右侧中部。 */
@@ -3404,6 +3582,12 @@ class OverlayService : Service() {
         moveAll(manager)
         // 实时识别模式的标注只在提示时出现，常驻圆片隐藏。
         labelChip?.visibility = if (overlayVisible && !recognition) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+        // 对方提示圆片只在实时识别模式显示。
+        opponentChip?.visibility = if (overlayVisible && recognition) {
             View.VISIBLE
         } else {
             View.GONE

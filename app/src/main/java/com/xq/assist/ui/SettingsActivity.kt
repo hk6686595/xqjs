@@ -31,6 +31,7 @@ class SettingsActivity : Activity() {
     private lateinit var autoSwitch: Design.SwitchRow
     private lateinit var diagnosticSwitch: Design.SwitchRow
     private lateinit var recognitionInterval: Design.SegmentedControl
+    private lateinit var opponentSwitch: Design.SwitchRow
     private lateinit var note: TextView
 
     private var settings = AnalysisSettings()
@@ -94,6 +95,8 @@ class SettingsActivity : Activity() {
                     Design.dp(this@SettingsActivity, 8f), 0, 0)
                 setTextColor(Palette.INK_FAINT)
             })
+            opponentSwitch = Design.SwitchRow(this)
+            card.addView(opponentSwitch)
         })
 
         content.addView(Design.card(this).also { card ->
@@ -216,6 +219,13 @@ class SettingsActivity : Activity() {
             settings.showCellLabels,
         ) { checked ->
             if (!syncing) persist { it.copy(showCellLabels = checked) }
+        }
+        opponentSwitch.bind(
+            "对方回合也提示",
+            "轮到对方走时用引擎算对方最佳着法，橙色显示",
+            settings.opponentHints,
+        ) { checked ->
+            if (!syncing) persist { it.copy(opponentHints = checked) }
         }
         liveSwitch.bind(
             "实时标注",
