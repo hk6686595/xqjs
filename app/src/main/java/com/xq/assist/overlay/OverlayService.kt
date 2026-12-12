@@ -266,6 +266,9 @@ class OverlayService : Service() {
     private var lastRecognizedMoveText: String? = null
     private var lastRecognitionCostMs = 0L
 
+    /** 实时识别跟踪到的轮走方：每次按实际走子推进，不依赖识别器的静态推断。 */
+    private var lastTurnSide: Int? = null
+
     private var hintWatchThread: HandlerThread? = null
     private var hintWatchHandler: Handler? = null
 
@@ -942,6 +945,7 @@ class OverlayService : Service() {
                 hintView?.showCellLabels = settings.showCellLabels
                 lastRecognition = null
                 lastRecognitionBoard = null
+                lastTurnSide = null
                 autoAnalysisKey = null
                 if (hasCalibration()) startRecognition() else refreshTriggerLabel()
             }
@@ -1419,6 +1423,7 @@ class OverlayService : Service() {
         lastRecognitionBoard = null
         lastRecognizedMoveText = null
         lastRecognitionCostMs = 0L
+        lastTurnSide = null
         autoAnalysisKey = null
         // 识别期间棋盘上不能有箭头/标注；信息卡在棋盘外，可以保留。
         hintView?.clearBoardOverlay()
@@ -1531,23 +1536,40 @@ class OverlayService : Service() {
         val prev = lastRecognitionBoard
         var lastMoveText: String? = null
         var rebuilt = false
+        var trackedTurn = lastTurnSide ?: result.sideToMove
         if (prev != null) {
             val moves = MoveInference.infer(prev, result.board)
             if (moves == null) {
                 rebuilt = true
+                // 突变（悔棋/换页）时轮次只能信识别器推断
+                trackedTurn = result.sideToMove
             } else if (moves.isNotEmpty()) {
                 var b: Board = prev
                 for (m in moves) {
                     lastMoveText = Notation.notate(b, m)
                     b = Rules.makeMove(b, m)
                 }
+                // 轮次由实际走子推进：第一步的走子方 + 步数奇偶决定最后一步，
+                // 最后一步的对方就是现在该走的一方。你走完 → 轮到对方；
+                // 对方走完 → 轮到你。不再依赖识别器的静态 sideToMove。
+                val firstSide = Pieces.sideOf(prev.at(moves.first().from))
+                val lastMover = if (moves.size % 2 == 1) {
+                    firstSide
+                } else {
+                    Pieces.otherSide(firstSide)
+                }
+                trackedTurn = Pieces.otherSide(lastMover)
             }
+            // moves 为空：局面没变，沿用上一次的轮走方
+        } else {
+            trackedTurn = result.sideToMove
         }
         lastRecognitionBoard = result.board.copy()
         lastRecognizedMoveText = lastMoveText
+        lastTurnSide = trackedTurn
 
         val perspective = bottomSide(result)
-        val myTurn = result.sideToMove == perspective
+        val myTurn = trackedTurn == perspective
         val change = when {
             lastMoveText != null -> "上一手：$lastMoveText"
             rebuilt -> "局面已重建"
@@ -1562,15 +1584,15 @@ class OverlayService : Service() {
                     change,
                     "轮到你走",
                 ),
-                "实时识别 · " + sideSummary(result, result.sideToMove, perspective),
+                "实时识别 · " + sideSummary(result, trackedTurn, perspective),
             )
             Log.i(
                 TAG,
                 "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
-                    "side=${result.sideToMove} turn=true move=$lastMoveText rebuilt=$rebuilt",
+                    "turn=true side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt",
             )
             if (settings.autoAnalyze) {
-                maybeAutoAnalyse(result, cal)
+                maybeAutoAnalyse(result, cal, trackedTurn)
             }
         } else {
             // 对手回合：不显示卡片/箭头/标注，只在后台继续识别等轮到我方。
@@ -1578,7 +1600,7 @@ class OverlayService : Service() {
             Log.i(
                 TAG,
                 "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
-                    "side=${result.sideToMove} turn=false move=$lastMoveText rebuilt=$rebuilt",
+                    "turn=false side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt",
             )
         }
         return settings.recognitionIntervalMs
@@ -1643,7 +1665,8 @@ class OverlayService : Service() {
             if (!recognitionRunning) return null
             val r = YoloRecognizer.recognize(
                 frame, cal, det,
-                settings.playerSide, settings.forcedSideToMove,
+                // 实时识别的轮次由走子变化推进，不再让「强制轮走方」覆盖识别。
+                settings.playerSide, AnalysisSettings.SIDE_AUTO,
                 checkScene = false,
             )
             val occupied = r.occupied()
@@ -1676,7 +1699,7 @@ class OverlayService : Service() {
             if (refined != null && refined.reason == null && refined.calibration != used) {
                 val r = YoloRecognizer.recognize(
                     frame, refined.calibration, det,
-                    settings.playerSide, settings.forcedSideToMove,
+                    settings.playerSide, AnalysisSettings.SIDE_AUTO,
                     checkScene = false,
                 )
                 if (r.occupied().isNotEmpty() &&
@@ -1850,7 +1873,11 @@ class OverlayService : Service() {
      *
      * 识别只在用户点「分」时作为兜底；这里的局面来自逐手验证过的跟踪棋盘。
      */
-    private fun maybeAutoAnalyse(recognition: Recognition, calibration: Calibration) {
+    private fun maybeAutoAnalyse(
+        recognition: Recognition,
+        calibration: Calibration,
+        sideToMove: Int = recognition.sideToMove,
+    ) {
         if (trackingPaused) return
         if (!settings.autoAnalyze) return
         if (settings.trackingMode == TrackingMode.HIGHLIGHT && !settings.liveLabels) return
@@ -1858,18 +1885,18 @@ class OverlayService : Service() {
         if (busy || editing || !isShowing || !overlayVisible) return
         val perspective = bottomSide(recognition)
         // 只在「轮到我方（棋盘下方）」时出招；对方回合一律不给提示。
-        if (recognition.sideToMove != perspective) return
+        if (sideToMove != perspective) return
         if (Fen.playableReason(recognition.board) != null) return
-        if (!Rules.hasLegalMoves(recognition.board, recognition.sideToMove)) return
+        if (!Rules.hasLegalMoves(recognition.board, sideToMove)) return
         if (!EngineHolder.isAvailable(this, settings.engineKind)) return
 
-        val key = Fen.serialize(recognition.board, recognition.sideToMove)
+        val key = Fen.serialize(recognition.board, sideToMove)
         val token = synchronized(autoLock) {
             if (key == autoAnalysisKey) return
             autoAnalysisKey = key
             ++autoAnalysisToken
         }
-        Log.i(TAG, "auto analyse side=${recognition.sideToMove}")
+        Log.i(TAG, "auto analyse side=$sideToMove")
 
         main.post {
             if (token != autoAnalysisToken || !isShowing || busy) return@post
@@ -1883,7 +1910,7 @@ class OverlayService : Service() {
                 "",
                 null,
                 listOf("思考中…", "自动分析 · 我方执$who"),
-                sideSummary(recognition, recognition.sideToMove, perspective) + " · 自动",
+                sideSummary(recognition, sideToMove, perspective) + " · 自动",
                 cells = recognition.cells,
                 fit = recognition.gridFit,
             )
@@ -1900,7 +1927,7 @@ class OverlayService : Service() {
                 val engine = EngineHolder.get(this, settings)
                 engine.analyse(
                     recognition.board,
-                    recognition.sideToMove,
+                    sideToMove,
                     settings.movetimeMs,
                     null,
                 )
@@ -1927,13 +1954,15 @@ class OverlayService : Service() {
                             "自动分析失败",
                             autoError?.takeIf { it.isNotBlank() } ?: "点「分」识别兜底",
                         ),
-                        sideSummary(recognition, recognition.sideToMove, perspective) + " · 自动",
+                        sideSummary(recognition, sideToMove, perspective) + " · 自动",
                     )
                     if (settings.trackingMode == TrackingMode.RECOGNITION) {
                         startHintWatch(recognition, calibration)
                     }
                 } else {
-                    showAutoOutcome(recognition, calibration, outcome, perspective, token)
+                    showAutoOutcome(
+                        recognition, calibration, outcome, perspective, token, sideToMove,
+                    )
                 }
             }
         }.start()
@@ -1946,9 +1975,9 @@ class OverlayService : Service() {
         outcome: EngineOutcome,
         perspective: Int,
         token: Int,
+        sideToMove: Int = recognition.sideToMove,
     ) {
         if (token != autoAnalysisToken) return
-        val sideToMove = recognition.sideToMove
         var move = outcome.bestMove
         var illegal = false
         if (move != null && !Rules.isLegalMove(recognition.board, move, sideToMove)) {
