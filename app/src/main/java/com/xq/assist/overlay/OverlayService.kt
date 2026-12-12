@@ -1898,10 +1898,9 @@ class OverlayService : Service() {
             changedCells = changed,
         ) ?: return null
         if (located.moves.isEmpty()) return null
-        // 定位着法必须落到当前识别局面，否则是动画中间帧的误定位。
-        var b: Board = prev
-        for (m in located.moves) b = Rules.makeMove(b, m)
-        if (b != result.board) return null
+        // 不再要求定位着法精确落到整盘识别局面：整盘识别每轮重认，
+        // 任一格兵种认错都会全盘不等，探针会被自己的校验毙掉（真机只
+        // 命中 1 次）。定位分数已由 MATCH_ACCEPT/救援增益把关，直接采用。
         // 定位成功：把当前帧补进参考库，后续帧的探针比对更稳。
         liveRefs = LiveTracker.absorb(result.board, flipped, probe, refs, source)
         return located
