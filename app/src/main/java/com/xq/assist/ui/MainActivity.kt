@@ -28,6 +28,7 @@ import com.xq.assist.engine.EngineHolder
 import com.xq.assist.engine.EngineKind
 import com.xq.assist.engine.NnueAssets
 import com.xq.assist.engine.SettingsStore
+import com.xq.assist.engine.TrackingMode
 import com.xq.assist.overlay.ForegroundWatch
 import com.xq.assist.overlay.OverlayService
 import com.xq.assist.service.ScreenCaptureService
@@ -59,6 +60,8 @@ class MainActivity : Activity() {
     private lateinit var calibrationValue: TextView
     private lateinit var autoHideValue: TextView
     private lateinit var gameSegment: Design.SegmentedControl
+    private lateinit var trackingSegment: Design.SegmentedControl
+    private lateinit var trackingNote: TextView
     private lateinit var gameNote: TextView
     private lateinit var engineSegment: Design.SegmentedControl
     private lateinit var engineNote: TextView
@@ -233,6 +236,18 @@ class MainActivity : Activity() {
         }
         card.addView(overlaySwitch)
 
+        card.addView(Design.label(this, "跟随方式").apply {
+            setPadding(0, Design.dp(this@MainActivity, 14f), 0, 0)
+        })
+        trackingSegment = Design.SegmentedControl(this)
+        card.addView(trackingSegment, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        trackingNote = Design.subtitle(this, "").apply {
+            setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 8f), 0, 0)
+        }
+        card.addView(trackingNote)
+
         card.addView(Design.divider(this))
 
         val calibrationRow = Design.row(
@@ -356,12 +371,33 @@ class MainActivity : Activity() {
         )
 
         syncingSwitch = true
+        val recognitionMode = settings.trackingMode == TrackingMode.RECOGNITION
         overlaySwitch.bind(
             "悬浮提示",
-            if (OverlayService.isShowing) "已开启 · 点右侧圆钮分析" else "游戏里点右侧圆钮分析",
+            when {
+                OverlayService.isShowing && recognitionMode -> "已开启 · 点「识」立即重认"
+                OverlayService.isShowing -> "已开启 · 点右侧圆钮分析"
+                recognitionMode -> "游戏里点「识」立即重认"
+                else -> "游戏里点右侧圆钮分析"
+            },
             OverlayService.isShowing,
         ) { checked -> if (!syncingSwitch) setOverlayEnabled(checked) }
         syncingSwitch = false
+
+        trackingSegment.submit(
+            TrackingMode.entries.map { it.label },
+            TrackingMode.entries.indexOf(settings.trackingMode),
+        ) { index ->
+            updateSettings { it.copy(trackingMode = TrackingMode.entries[index]) }
+        }
+        trackingNote.text = when (settings.trackingMode) {
+            TrackingMode.RECOGNITION ->
+                "约 ${AnalysisSettings.recognitionIntervalLabel(settings.recognitionIntervalMs)}" +
+                    " 整盘重认；轮到我方自动提示，正常对局不用「分」"
+            else ->
+                "100ms 像素跟随 + 游戏最后一步高亮；点「分」分析、长按微调"
+        }
+        trackingNote.setTextColor(Palette.INK_FAINT)
 
         val calStore = CalibrationStore(this)
         // 顺手整理历史数据：同一页面上反复微调留下的近似重复会合并掉，

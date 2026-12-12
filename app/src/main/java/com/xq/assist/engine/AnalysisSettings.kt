@@ -5,6 +5,23 @@ import com.xq.assist.capture.GameSource
 import com.xq.assist.core.Pieces
 
 /**
+ * 实时跟随方式。
+ *
+ * - [HIGHLIGHT]：像素增量 + 游戏最后一步高亮，100ms 级，省电；
+ * - [RECOGNITION]：固定间隔整盘重认，变化/轮走都从识别结果来，稳定但更重。
+ */
+enum class TrackingMode(val key: String, val label: String) {
+    HIGHLIGHT("highlight", "高亮跟随"),
+    RECOGNITION("recognition", "实时识别"),
+    ;
+
+    companion object {
+        fun fromKey(key: String?): TrackingMode =
+            entries.firstOrNull { it.key == key } ?: HIGHLIGHT
+    }
+}
+
+/**
  * 分析相关设置（持久化到与定标相同的 SharedPreferences）。
  *
  * 只放用户可以在主界面/悬浮层切换的少量选项，避免设置页膨胀。
@@ -30,10 +47,14 @@ data class AnalysisSettings(
      */
     val liveLabels: Boolean = false,
     /**
-     * 自动分析：实时标注判定出「轮到我方」时，直接用跟踪到的局面求一手，
-     * 不用再点「分」。依赖 [liveLabels]。
+     * 自动分析：实时跟随判定出「轮到我方」时，直接用跟踪到的局面求一手，
+     * 不用再点「分」。高亮跟随依赖 [liveLabels]，实时识别模式独立生效。
      */
     val autoAnalyze: Boolean = false,
+    /** 实时跟随方式。 */
+    val trackingMode: TrackingMode = TrackingMode.HIGHLIGHT,
+    /** 实时识别模式的识别间隔（毫秒）。 */
+    val recognitionIntervalMs: Long = 1000L,
     /** 当前识别的游戏；决定加载哪一套棋子模板。 */
     val gameSource: GameSource = GameSource.TIAN_TIAN,
     /** 使用哪个引擎做分析。 */
@@ -49,11 +70,18 @@ data class AnalysisSettings(
         val MOVETIMES = longArrayOf(600L, 1000L, 2000L)
         val THREAD_OPTIONS = intArrayOf(0, 2, 4)
         val HASH_OPTIONS = intArrayOf(32, 64, 128)
+        val RECOGNITION_INTERVALS = longArrayOf(800L, 1000L, 1500L)
 
         fun movetimeLabel(ms: Long): String = when (ms) {
             600L -> "快 0.6s"
             2000L -> "深 2s"
             else -> "标准 1s"
+        }
+
+        fun recognitionIntervalLabel(ms: Long): String = when (ms) {
+            800L -> "0.8s"
+            1500L -> "1.5s"
+            else -> "1s"
         }
 
         fun threadsLabel(threads: Int): String =
@@ -105,6 +133,8 @@ object SettingsStore {
     private const val KEY_CELL_LABELS = "show_cell_labels"
     private const val KEY_LIVE_LABELS = "live_labels"
     private const val KEY_AUTO_ANALYZE = "auto_analyze"
+    private const val KEY_TRACKING_MODE = "tracking_mode"
+    private const val KEY_RECOGNITION_INTERVAL = "recognition_interval"
     private const val KEY_GAME_SOURCE = "game_source"
     private const val KEY_ENGINE_KIND = "engine_kind"
 
@@ -116,6 +146,10 @@ object SettingsStore {
         val hash = prefs.getInt(KEY_HASH, defaults.hashMb)
         val playerSide = prefs.getInt(KEY_PLAYER_SIDE, defaults.playerSide)
         val forcedSide = prefs.getInt(KEY_FORCED_SIDE, defaults.forcedSideToMove)
+        val recognition = prefs.getLong(
+            KEY_RECOGNITION_INTERVAL,
+            defaults.recognitionIntervalMs,
+        )
         return AnalysisSettings(
             movetimeMs = if (movetime in AnalysisSettings.MOVETIMES) {
                 movetime
@@ -138,6 +172,14 @@ object SettingsStore {
             showCellLabels = prefs.getBoolean(KEY_CELL_LABELS, defaults.showCellLabels),
             liveLabels = prefs.getBoolean(KEY_LIVE_LABELS, defaults.liveLabels),
             autoAnalyze = prefs.getBoolean(KEY_AUTO_ANALYZE, defaults.autoAnalyze),
+            trackingMode = TrackingMode.fromKey(
+                prefs.getString(KEY_TRACKING_MODE, defaults.trackingMode.key),
+            ),
+            recognitionIntervalMs = if (recognition in AnalysisSettings.RECOGNITION_INTERVALS) {
+                recognition
+            } else {
+                defaults.recognitionIntervalMs
+            },
             gameSource = GameSource.fromKey(
                 prefs.getString(KEY_GAME_SOURCE, defaults.gameSource.key),
             ),
@@ -159,6 +201,8 @@ object SettingsStore {
             .putBoolean(KEY_CELL_LABELS, settings.showCellLabels)
             .putBoolean(KEY_LIVE_LABELS, settings.liveLabels)
             .putBoolean(KEY_AUTO_ANALYZE, settings.autoAnalyze)
+            .putString(KEY_TRACKING_MODE, settings.trackingMode.key)
+            .putLong(KEY_RECOGNITION_INTERVAL, settings.recognitionIntervalMs)
             .putString(KEY_GAME_SOURCE, settings.gameSource.key)
             .putString(KEY_ENGINE_KIND, settings.engineKind.key)
             .apply()

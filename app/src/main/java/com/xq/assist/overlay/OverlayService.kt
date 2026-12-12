@@ -41,6 +41,7 @@ import com.xq.assist.engine.EngineKind
 import com.xq.assist.engine.EngineOutcome
 import com.xq.assist.engine.EngineProgress
 import com.xq.assist.engine.SettingsStore
+import com.xq.assist.engine.TrackingMode
 import com.xq.assist.engine.Uci
 import com.xq.assist.service.ScreenCaptureService
 import com.xq.assist.ui.SetupActivity
@@ -127,6 +128,27 @@ class OverlayService : Service() {
 
         /** 悬浮层自动精修的时间上限（秒）。 */
         private const val AUTO_REFINE_SECONDS = 8.0
+
+        /** 实时识别：判定画面稳定时，两次抓帧的间隔。 */
+        private const val RECOGNITION_STABLE_GAP_MS = 160L
+
+        /** 实时识别：稳定检测最多等几次。 */
+        private const val RECOGNITION_STABLE_ATTEMPTS = 3
+
+        /** 实时识别：定标不可靠时自动精修的时间上限（秒）。 */
+        private const val RECOGNITION_REFINE_SECONDS = 2.5
+
+        /** 实时识别：提示期间落子监视的轮询间隔。 */
+        private const val HINT_WATCH_INTERVAL_MS = 150L
+
+        /** 实时识别：提示停留超过该时长后强制重建一次（防止监视漏检卡死）。 */
+        private const val HINT_TIMEOUT_MS = 15_000L
+
+        /** 实时识别：检测到落子后，等画面稳定再重新识别的延时。 */
+        private const val RECOGNITION_AFTER_MOVE_MS = 250L
+
+        /** 实时识别模式下抓屏缓存间隔（落子监视需要）。 */
+        private const val RECOGNITION_CAPTURE_INTERVAL_MS = 150L
 
         /**
          * 前台检测周期。
@@ -217,6 +239,34 @@ class OverlayService : Service() {
 
     /** 正在抓取定标画面（防止连点重复进入）。 */
     private var calibrationCapture = false
+
+    // ---- 实时识别 ----
+
+    private var recognitionThread: HandlerThread? = null
+    private var recognitionHandler: Handler? = null
+
+    @Volatile
+    private var recognitionRunning = false
+
+    private var lastRecognition: Recognition? = null
+    private var lastRecognitionBoard: Board? = null
+    private var lastRecognizedMoveText: String? = null
+    private var lastRecognitionCostMs = 0L
+
+    private var hintWatchThread: HandlerThread? = null
+    private var hintWatchHandler: Handler? = null
+
+    @Volatile
+    private var hintWatchRunning = false
+
+    private var hintWatchBoard: Board? = null
+    private var hintWatchCalibration: Calibration? = null
+    private var hintWatchBaseline: PixelProbe.FrameProbe? = null
+    private var hintWatchFlipped = false
+    private var hintShownAt = 0L
+
+    /** 悬浮层的屏幕高度（识别模式吸附按钮用）。 */
+    private var screenHeightPx = 0
 
     /** 悬浮层的屏幕宽度（显示时记录，拖拽时用来判断圆片放左边还是右边）。 */
     private var screenWidthPx = 0
@@ -369,8 +419,10 @@ class OverlayService : Service() {
                     labelChip?.let { applyLabelChipLook(it, settings.showCellLabels) }
                     // 主界面也能切引擎，这里同步圆片文案，避免两处显示不一致。
                     engineChip?.let { applyEngineChipLook(it) }
-                    // 实时标注/自动分析可能刚被打开或关掉，这里按最新设置起停。
-                    restartLiveIfNeeded()
+                    // 跟随方式/标注/自动分析可能刚改过，按最新设置重新起停；
+                    // 模式切换时按钮位置也要重新吸附。
+                    applyTrackingLayout()
+                    restartTrackingIfNeeded()
                 }
             }
         }
@@ -396,6 +448,7 @@ class OverlayService : Service() {
         // 与抓屏用同一套真实尺寸，保证网格和画面严格对齐
         val (screenWidth, screenHeight) = ScreenCaptureService.realDisplaySize(this)
         screenWidthPx = screenWidth
+        screenHeightPx = screenHeight
 
         val hint = HintView(this).apply {
             showCellLabels = settings.showCellLabels
@@ -529,7 +582,8 @@ class OverlayService : Service() {
 
         warmUpAsync()
         startForegroundWatch()
-        restartLiveIfNeeded()
+        applyTrackingLayout()
+        restartTrackingIfNeeded()
         refreshTriggerLabel()
         // 没有定标时按钮就是「标」：它是进入游戏后第一件要做的事。
         // 标注关掉时明确说一声：它是「分」分析后最主要的核对手段，
@@ -538,6 +592,8 @@ class OverlayService : Service() {
             when {
                 calibrationNeeded ->
                     "还没有定标：点「标」对着棋盘点左上、右下两个交叉点"
+                settings.trackingMode == TrackingMode.RECOGNITION ->
+                    "实时识别已开启：棋盘干净时自动重认，轮到你走时给提示"
                 !settings.showCellLabels ->
                     "悬浮提示已开启（棋子标注已关闭，点旁边「隐」可打开）"
                 settings.liveLabels && lastSnapshot == null ->
@@ -551,6 +607,8 @@ class OverlayService : Service() {
         // 关闭悬浮层时尽快停下抓帧/精修/搜索。
         cancelRequested = true
         stopLive()
+        stopRecognition()
+        stopHintWatch()
         cancelAutoAnalysis()
         // 参考库属于「这一局的这一盘」，悬浮层关掉就作废；下次点「分」
         // 会用新的干净帧重建。
@@ -729,7 +787,14 @@ class OverlayService : Service() {
         hintView?.visibility = v
         trigger?.visibility = v
         sideChip?.visibility = v
-        labelChip?.visibility = v
+        // 实时识别模式的标注只在提示时出现，不在常驻圆片里单独开关
+        labelChip?.visibility = if (
+            v == View.VISIBLE && settings.trackingMode != TrackingMode.RECOGNITION
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         // 引擎圆片同样跟着收起：游戏切到后台时留一个孤零零的圆片没有意义。
         engineChip?.visibility = v
     }
@@ -809,9 +874,21 @@ class OverlayService : Service() {
     }
 
     /** 按最新设置起停实时跟随。设置页 / 标注开关 / 悬浮层开关都会调它。 */
-    private fun restartLiveIfNeeded() {
+    private fun restartTrackingIfNeeded() {
         stopLive()
-        if (settings.liveLabels && settings.showCellLabels && hintView != null) {
+        stopRecognition()
+        stopHintWatch()
+        hintView?.clearBoardOverlay()
+        overlayExtra = false
+        if (settings.trackingMode == TrackingMode.RECOGNITION) {
+            if (hintView != null) {
+                hintView?.showCellLabels = settings.showCellLabels
+                lastRecognition = null
+                lastRecognitionBoard = null
+                autoAnalysisKey = null
+                if (hasCalibration()) startRecognition() else refreshTriggerLabel()
+            }
+        } else if (settings.liveLabels && settings.showCellLabels && hintView != null) {
             startLive()
             // 刚打开时如果已经轮到玩家，直接补一次自动分析。
             if (settings.autoAnalyze) {
@@ -822,6 +899,7 @@ class OverlayService : Service() {
                 }
             }
         }
+        refreshTriggerLabel()
     }
 
     private fun startLive() {
@@ -1260,6 +1338,401 @@ class OverlayService : Service() {
         return Board.index(Board.COLS - 1 - x, Board.ROWS - 1 - y)
     }
 
+    // ------------------------------------------------------------ 实时识别
+
+    /**
+     * 实时识别不走增量/字形猜测：固定间隔在**干净棋盘**上整盘重认，
+     * 变化、轮走、引擎提示都以识别结果为准。一次识别错误只影响一个周期，
+     * 不会累积。
+     */
+    private fun startRecognition() {
+        if (recognitionRunning) return
+        if (settings.trackingMode != TrackingMode.RECOGNITION) return
+        if (!isShowing || hintView == null) return
+        if (!hasCalibration()) {
+            refreshTriggerLabel()
+            return
+        }
+        if (ScreenCaptureService.instance == null) {
+            toast("请先在主界面「开始抓屏」")
+            return
+        }
+        recognitionRunning = true
+        lastRecognition = null
+        lastRecognitionBoard = null
+        lastRecognizedMoveText = null
+        lastRecognitionCostMs = 0L
+        autoAnalysisKey = null
+        // 识别期间棋盘上不能有箭头/标注；信息卡在棋盘外，可以保留。
+        hintView?.clearBoardOverlay()
+        hintView?.showCellLabels = settings.showCellLabels
+        overlayExtra = false
+        ScreenCaptureService.instance?.frameIntervalMs = RECOGNITION_CAPTURE_INTERVAL_MS
+        val thread = HandlerThread("xq-recognition").also { it.start() }
+        recognitionThread = thread
+        val handler = Handler(thread.looper)
+        recognitionHandler = handler
+        handler.postDelayed(recognitionTick, 350L)
+        hintView?.setInfo(listOf("实时识别已启动", "等待画面…"), "实时识别")
+        Log.i(TAG, "recognition started")
+    }
+
+    private fun stopRecognition() {
+        if (!recognitionRunning) return
+        recognitionRunning = false
+        recognitionHandler?.removeCallbacksAndMessages(null)
+        recognitionThread?.quitSafely()
+        recognitionHandler = null
+        recognitionThread = null
+        ScreenCaptureService.instance?.frameIntervalMs =
+            ScreenCaptureService.DEFAULT_FRAME_INTERVAL_MS
+        Log.i(TAG, "recognition stopped")
+    }
+
+    private val recognitionTick = object : Runnable {
+        override fun run() {
+            if (!recognitionRunning) return
+            var next = settings.recognitionIntervalMs
+            try {
+                if (settings.trackingMode != TrackingMode.RECOGNITION) {
+                    stopRecognition()
+                    return
+                }
+                if (!isShowing || editing || busy || !overlayVisible) {
+                    next = 500L
+                } else if (overlayExtra) {
+                    // 提示还在：落子监视负责清提示，识别先不跑
+                    next = 300L
+                } else {
+                    next = recognitionStep()
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "recognition tick failed", t)
+            } finally {
+                if (recognitionRunning) {
+                    recognitionHandler?.postDelayed(this, next)
+                }
+            }
+        }
+    }
+
+    /** 一次实时识别；返回下一次识别前的延时。 */
+    private fun recognitionStep(): Long {
+        val capture = ScreenCaptureService.instance ?: run {
+            setRecognitionInfo(listOf("请先开始抓屏"))
+            return 1000L
+        }
+        val det = ensureDetector() ?: run {
+            setRecognitionInfo(listOf("识别模板未就绪"))
+            return 1500L
+        }
+        val candidates = CalibrationStore(this).candidatesFor(
+            settings.gameSource,
+            capture.captureWidth,
+            capture.captureHeight,
+            preferred = lastCalibration,
+        )
+        if (candidates.isEmpty()) {
+            setRecognitionInfo(listOf("还没有定标", "点「标」抓取棋盘画面"))
+            return 1500L
+        }
+
+        val frame = captureStableFrame(capture, candidates.first()) ?: run {
+            setRecognitionInfo(listOf("等待画面稳定…"))
+            return 300L
+        }
+        val started = System.nanoTime()
+        val recognized = recognizeBoardLoop(frame, det, candidates)
+        frame.recycle()
+        if (recognized == null) {
+            setRecognitionInfo(listOf("识别不可靠", "请检查定标或画面"))
+            return 1000L
+        }
+        val result = recognized.first
+        val cal = recognized.second
+        lastRecognitionCostMs = (System.nanoTime() - started) / 1_000_000
+        lastCalibration = cal
+        lastRecognition = result
+
+        // 明显不可信的盘面绝不喂给引擎
+        if (result.occupied().isEmpty() ||
+            result.alignmentMean() < YoloDetector.MIN_ALIGN ||
+            result.misaligned ||
+            Fen.playableReason(result.board) != null ||
+            !Rules.hasLegalMoves(result.board, result.sideToMove)
+        ) {
+            val why = result.issues.firstOrNull()
+                ?: Fen.playableReason(result.board)
+                ?: "识别不可靠"
+            setRecognitionInfo(
+                listOf("识别不可靠 · $lastRecognitionCostMs ms", why),
+            )
+            return 1000L
+        }
+
+        // 计算变化：识别为准，MoveInference 只负责描述上一手
+        val prev = lastRecognitionBoard
+        var lastMoveText: String? = null
+        var rebuilt = false
+        if (prev != null) {
+            val moves = MoveInference.infer(prev, result.board)
+            if (moves == null) {
+                rebuilt = true
+            } else if (moves.isNotEmpty()) {
+                var b: Board = prev
+                for (m in moves) {
+                    lastMoveText = Notation.notate(b, m)
+                    b = Rules.makeMove(b, m)
+                }
+            }
+        }
+        lastRecognitionBoard = result.board.copy()
+        lastRecognizedMoveText = lastMoveText
+
+        val perspective = bottomSide(result)
+        val myTurn = result.sideToMove == perspective
+        val change = when {
+            lastMoveText != null -> "上一手：$lastMoveText"
+            rebuilt -> "局面已重建"
+            prev != null -> "局面未变"
+            else -> "已建立基准"
+        }
+        setRecognitionInfo(
+            listOf(
+                "识别 ${lastRecognitionCostMs}ms · ${result.occupied().size} 子",
+                change,
+                if (myTurn) "轮到你走" else "轮对方走",
+            ),
+            "实时识别 · " + sideSummary(result, result.sideToMove, perspective),
+        )
+        Log.i(
+            TAG,
+            "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
+                "side=${result.sideToMove} turn=$myTurn move=$lastMoveText rebuilt=$rebuilt",
+        )
+
+        if (myTurn && settings.autoAnalyze) {
+            maybeAutoAnalyse(result, cal)
+        }
+        return settings.recognitionIntervalMs
+    }
+
+    private fun setRecognitionInfo(lines: List<String>, side: String = "实时识别") {
+        main.post {
+            if (!isShowing) return@post
+            hintView?.setInfo(lines, side)
+        }
+    }
+
+    /** 两帧亮度差达到稳定阈值才算可以识别；等不到就下一轮重试。 */
+    private fun captureStableFrame(
+        capture: ScreenCaptureService,
+        calibration: Calibration,
+    ): Bitmap? {
+        var bmp = capture.captureFrame() ?: return null
+        var attempts = 0
+        while (attempts < RECOGNITION_STABLE_ATTEMPTS) {
+            if (!recognitionRunning) {
+                bmp.recycle()
+                return null
+            }
+            Thread.sleep(RECOGNITION_STABLE_GAP_MS)
+            val next = capture.captureFrame() ?: break
+            val diff = boardDiff(bmp, next, calibration)
+            bmp.recycle()
+            bmp = next
+            attempts++
+            if (diff < BOARD_STABLE_DIFF) return bmp
+        }
+        bmp.recycle()
+        return null
+    }
+
+    /**
+     * 多份定标择优的整盘识别（不做增量）。
+     *
+     * 与手动「分」的区别：这里不接受不可信结果，最多做一次短时精修；
+     * 识别失败就返回 null，由下一轮重试。
+     */
+    private fun recognizeBoardLoop(
+        frame: Bitmap,
+        det: YoloDetector,
+        candidates: List<Calibration>,
+    ): Pair<Recognition, Calibration>? {
+        var bestScore = -1f
+        var best: Recognition? = null
+        var used = candidates.first()
+        for (cal in candidates) {
+            if (!recognitionRunning) return null
+            val r = YoloRecognizer.recognize(
+                frame, cal, det,
+                settings.playerSide, settings.forcedSideToMove,
+                checkScene = false,
+            )
+            val occupied = r.occupied()
+            if (occupied.isEmpty()) continue
+            val align = occupied.map { it.alignmentConfidence }.average().toFloat()
+            val score = occupied.size + align * 4f
+            if (best == null || score > bestScore + CAL_SCORE_EPS) {
+                bestScore = score
+                used = det.lastCalibration ?: cal
+                best = r
+            }
+            if (occupied.size >= TRUSTED_PIECE_COUNT && align >= TRUSTED_ALIGN) break
+        }
+
+        val current = best
+        val needsRefine = current == null ||
+            current.occupied().isEmpty() ||
+            current.alignmentMean() < YoloDetector.MIN_ALIGN ||
+            current.misaligned ||
+            Fen.playableReason(current.board) != null
+        if (needsRefine) {
+            setRecognitionInfo(listOf("正在校正定标…"))
+            val refined = runCatching {
+                det.refineCalibration(
+                    frame, used,
+                    maxSeconds = RECOGNITION_REFINE_SECONDS,
+                    shouldCancel = { !recognitionRunning || !isShowing },
+                )
+            }.getOrNull()
+            if (refined != null && refined.reason == null && refined.calibration != used) {
+                val r = YoloRecognizer.recognize(
+                    frame, refined.calibration, det,
+                    settings.playerSide, settings.forcedSideToMove,
+                    checkScene = false,
+                )
+                if (r.occupied().isNotEmpty() &&
+                    (Fen.playableReason(r.board) == null ||
+                        r.alignmentMean() > (current?.alignmentMean() ?: 0f))
+                ) {
+                    used = det.lastCalibration ?: refined.calibration
+                    CalibrationStore(this).save(used.withGame(settings.gameSource))
+                    return r to used
+                }
+            }
+        }
+        return best?.let { it to used }
+    }
+
+    /**
+     * 提示期间的落子监视：只看“棋盘是否变了”，不解释走子。
+     * 一变就清提示，交给下一次整盘识别重建局面。
+     */
+    private fun startHintWatch(recognition: Recognition, calibration: Calibration) {
+        if (settings.trackingMode != TrackingMode.RECOGNITION) return
+        if (!isShowing || !overlayVisible) return
+        stopHintWatch()
+        hintWatchBoard = recognition.board.copy()
+        hintWatchCalibration = calibration
+        hintWatchBaseline = null
+        hintWatchFlipped = recognition.flipped
+        hintShownAt = SystemClock.elapsedRealtime()
+        hintWatchRunning = true
+        val thread = HandlerThread("xq-hint-watch").also { it.start() }
+        hintWatchThread = thread
+        val handler = Handler(thread.looper)
+        hintWatchHandler = handler
+        handler.postDelayed(hintWatchTick, HINT_WATCH_INTERVAL_MS)
+        Log.i(TAG, "hint watch started")
+    }
+
+    private fun stopHintWatch() {
+        if (!hintWatchRunning) return
+        hintWatchRunning = false
+        hintWatchHandler?.removeCallbacksAndMessages(null)
+        hintWatchThread?.quitSafely()
+        hintWatchHandler = null
+        hintWatchThread = null
+        hintWatchBaseline = null
+        hintWatchBoard = null
+        hintWatchCalibration = null
+        Log.i(TAG, "hint watch stopped")
+    }
+
+    private val hintWatchTick = object : Runnable {
+        override fun run() {
+            if (!hintWatchRunning) return
+            try {
+                val board = hintWatchBoard
+                val cal = hintWatchCalibration
+                val capture = ScreenCaptureService.instance
+                if (!isShowing || editing || !overlayVisible ||
+                    board == null || cal == null || capture == null
+                ) {
+                    if (!isShowing || !overlayVisible) stopHintWatch()
+                    return
+                }
+                val probe = runCatching {
+                    capture.withLatestFrame { frame ->
+                        settings.gameSource.probeFrame(frame, cal)
+                    }?.second
+                }.getOrNull()
+                if (probe != null) {
+                    // 提示自己在棋盘上画了箭头/标注，不能再用「占位 vs 棋盘」
+                    // 判断（箭头是深色，会把空格撑成有子）。只用两帧指纹差：
+                    // 静态箭头/标注互相抵消；落子会让起点暗占比下降、落点上升。
+                    val baseline = hintWatchBaseline
+                    hintWatchBaseline = probe
+                    if (baseline != null) {
+                        val diff = PixelProbe.diffFrames(baseline, probe)
+                        if (diff.left.isNotEmpty() || diff.arrived.isNotEmpty()) {
+                            Log.i(TAG, "hint watch: board changed")
+                            onBoardChanged(force = false)
+                            return
+                        }
+                    }
+                }
+                if (SystemClock.elapsedRealtime() - hintShownAt >= HINT_TIMEOUT_MS) {
+                    Log.i(TAG, "hint watch: timeout, rebuild")
+                    onBoardChanged(force = true)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "hint watch failed", t)
+            } finally {
+                if (hintWatchRunning) {
+                    hintWatchHandler?.postDelayed(this, HINT_WATCH_INTERVAL_MS)
+                }
+            }
+        }
+    }
+
+    private fun onBoardChanged(force: Boolean) {
+        stopHintWatch()
+        main.post {
+            if (!isShowing) return@post
+            hintView?.clearBoardOverlay()
+            overlayExtra = false
+            // 超时但没有新着：清掉引擎去重键，让同一局面能重新提示
+            if (force) autoAnalysisKey = null
+            cancelAutoAnalysis()
+        }
+        recognitionHandler?.removeCallbacksAndMessages(null)
+        recognitionHandler?.postDelayed(recognitionTick, RECOGNITION_AFTER_MOVE_MS)
+    }
+
+    /** 实时识别模式下点「识」（或高亮模式点「分」的分支）。 */
+    private fun requestRecognitionNow() {
+        if (settings.trackingMode != TrackingMode.RECOGNITION) {
+            analyseNow()
+            return
+        }
+        stopHintWatch()
+        hintView?.clearBoardOverlay()
+        overlayExtra = false
+        cancelAutoAnalysis()
+        autoAnalysisKey = null
+        if (!recognitionRunning) {
+            startRecognition()
+        } else {
+            recognitionHandler?.removeCallbacksAndMessages(null)
+            recognitionHandler?.post(recognitionTick)
+        }
+        trigger?.text = "…"
+        main.postDelayed({ if (!editing && !busy) refreshTriggerLabel() }, 1200L)
+        Log.i(TAG, "recognition forced")
+    }
+
     // ------------------------------------------------------------ 自动分析
 
     /**
@@ -1294,8 +1767,9 @@ class OverlayService : Service() {
      * 识别只在用户点「分」时作为兜底；这里的局面来自逐手验证过的跟踪棋盘。
      */
     private fun maybeAutoAnalyse(recognition: Recognition, calibration: Calibration) {
-        if (!settings.liveLabels || !settings.autoAnalyze) return
-        if (livePaused) return
+        if (!settings.autoAnalyze) return
+        if (settings.trackingMode == TrackingMode.HIGHLIGHT && !settings.liveLabels) return
+        if (settings.trackingMode == TrackingMode.HIGHLIGHT && livePaused) return
         if (busy || editing || !isShowing || !overlayVisible) return
         val perspective = bottomSide(recognition)
         // 只在「轮到我方（棋盘下方）」时出招；对方回合一律不给提示。
@@ -1328,6 +1802,9 @@ class OverlayService : Service() {
                 cells = recognition.cells,
                 fit = recognition.gridFit,
             )
+            if (settings.trackingMode == TrackingMode.RECOGNITION) {
+                startHintWatch(recognition, calibration)
+            }
         }
 
         Thread {
@@ -1367,6 +1844,9 @@ class OverlayService : Service() {
                         ),
                         sideSummary(recognition, recognition.sideToMove, perspective) + " · 自动",
                     )
+                    if (settings.trackingMode == TrackingMode.RECOGNITION) {
+                        startHintWatch(recognition, calibration)
+                    }
                 } else {
                     showAutoOutcome(recognition, calibration, outcome, perspective, token)
                 }
@@ -1437,6 +1917,9 @@ class OverlayService : Service() {
             cells = recognition.cells,
             fit = recognition.gridFit,
         )
+        if (settings.trackingMode == TrackingMode.RECOGNITION) {
+            startHintWatch(recognition, calibration)
+        }
     }
 
     // ---------------------------------------------------------------- 预热
@@ -1511,6 +1994,7 @@ class OverlayService : Service() {
         calibrationNeeded = !hasCalibration()
         trigger?.text = when {
             calibrationNeeded -> "标"
+            settings.trackingMode == TrackingMode.RECOGNITION -> "识"
             warmUpRunning -> "预"
             else -> "分"
         }
@@ -2326,7 +2810,7 @@ class OverlayService : Service() {
         labelChip?.let { applyLabelChipLook(it, next) }
         // 实时跟随以「标注显示着」为前提：关掉标注就该停下来省电，
         // 打开时再恢复。
-        restartLiveIfNeeded()
+        restartTrackingIfNeeded()
         toast(if (next) "棋子标注：开" else "棋子标注：关")
     }
 
@@ -2718,6 +3202,62 @@ class OverlayService : Service() {
         }
     }
 
+    /** 按跟子方式摆放悬浮按钮/圆片：实时识别放棋盘上方，高亮跟随保持右侧中部。 */
+    private fun applyTrackingLayout() {
+        val manager = wm ?: return
+        val tp = triggerParams ?: return
+        val density = resources.displayMetrics.density
+        val recognition = settings.trackingMode == TrackingMode.RECOGNITION
+        if (recognition) {
+            tp.x = (12 * density).toInt()
+            tp.y = statusBarHeightPx() + (8 * density).toInt()
+        } else {
+            tp.x = screenWidthPx - tp.width - (10 * density).toInt()
+            tp.y = screenHeightPx / 2
+        }
+        keepTriggerOutOfBoard(tp)
+        moveAll(manager)
+        // 实时识别模式的标注只在提示时出现，常驻圆片隐藏。
+        labelChip?.visibility = if (overlayVisible && !recognition) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+    }
+
+    /** 实时识别模式：按钮不许压在定标区域内，拖上去就吸附到棋盘上方/下方。 */
+    private fun keepTriggerOutOfBoard(tp: WindowManager.LayoutParams) {
+        if (settings.trackingMode != TrackingMode.RECOGNITION) return
+        if (screenWidthPx <= 0 || screenHeightPx <= 0) return
+        val cal = lastCalibration ?: CalibrationStore(this)
+            .candidatesFor(settings.gameSource, screenWidthPx, screenHeightPx)
+            .firstOrNull() ?: return
+        val left = cal.left * screenWidthPx
+        val right = cal.right * screenWidthPx
+        val top = cal.top * screenHeightPx
+        val bottom = cal.bottom * screenHeightPx
+        val size = tp.width
+        val centerX = tp.x + size / 2f
+        val centerY = tp.y + size / 2f
+        if (centerX <= left || centerX >= right) return
+        if (centerY <= top || centerY >= bottom) return
+        val gap = (6 * resources.displayMetrics.density).toInt()
+        tp.y = if (centerY < screenHeightPx / 2f) {
+            (top - size - gap).toInt().coerceAtLeast(0)
+        } else {
+            (bottom + gap).toInt().coerceAtMost(screenHeightPx - size)
+        }
+    }
+
+    private fun statusBarHeightPx(): Int {
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id > 0) {
+            resources.getDimensionPixelSize(id)
+        } else {
+            (24 * resources.displayMetrics.density).toInt()
+        }
+    }
+
     /** 「分」按钮的触摸：拖动整体；单击分析；长按（或编辑中单击）进入/保存网格微调。 */
     private inner class DragTouch : View.OnTouchListener {
         private var downX = 0f
@@ -2761,9 +3301,15 @@ class OverlayService : Service() {
                             busy -> analyseNow()
                             // 没有定标时按钮显示「标」：点/长按都是抓游戏画面定标。
                             calibrationNeeded -> startCalibrationCapture()
+                            // 实时识别模式：单击强制重认，长按仍是网格微调。
+                            settings.trackingMode == TrackingMode.RECOGNITION && held < 600 ->
+                                requestRecognitionNow()
                             held >= 600 -> enterEditMode()
                             else -> analyseNow()
                         }
+                    } else {
+                        keepTriggerOutOfBoard(params)
+                        moveAll(manager)
                     }
                     return true
                 }
@@ -2813,7 +3359,12 @@ class OverlayService : Service() {
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) onTap()
+                    if (!moved) {
+                        onTap()
+                    } else {
+                        keepTriggerOutOfBoard(params)
+                        moveAll(manager)
+                    }
                     return true
                 }
             }

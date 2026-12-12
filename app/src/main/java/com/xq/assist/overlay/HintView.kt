@@ -248,6 +248,27 @@ class HintView(context: Context) : View(context) {
 
     val hasOverlayContent: Boolean get() = overlayDirty
 
+    /**
+     * 棋盘上是否有箭头或逐格标注。
+     *
+     * 与 [hasOverlayContent] 的区别：右上信息卡在棋盘外，实时识别模式可以
+     * 保留它；只有压在棋盘上的箭头/标注会污染识别，必须清掉。
+     */
+    val hasBoardOverlay: Boolean
+        get() = bestMove != null ||
+            (showCellLabels && cellGuesses.isNotEmpty()) ||
+            notice != null
+
+    /** 只清棋盘上的箭头/逐格标注/浮字，保留右上信息卡。 */
+    fun clearBoardOverlay() {
+        bestMove = null
+        pvMoves = emptyList()
+        cellGuesses = emptyList()
+        notice = null
+        overlayDirty = infoLines.isNotEmpty() || scoreText.isNotEmpty() || sideText.isNotEmpty()
+        invalidate()
+    }
+
     /** 只收掉箭头与信息卡，保留逐格标注。 */
     fun clearArrows() {
         bestMove = null

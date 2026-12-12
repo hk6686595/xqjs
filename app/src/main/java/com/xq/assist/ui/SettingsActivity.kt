@@ -12,6 +12,7 @@ import com.xq.assist.core.Pieces
 import com.xq.assist.engine.AnalysisSettings
 import com.xq.assist.engine.EngineHolder
 import com.xq.assist.engine.SettingsStore
+import com.xq.assist.engine.TrackingMode
 import com.xq.assist.overlay.OverlayService
 
 /**
@@ -29,6 +30,7 @@ class SettingsActivity : Activity() {
     private lateinit var liveSwitch: Design.SwitchRow
     private lateinit var autoSwitch: Design.SwitchRow
     private lateinit var diagnosticSwitch: Design.SwitchRow
+    private lateinit var recognitionInterval: Design.SegmentedControl
     private lateinit var note: TextView
 
     private var settings = AnalysisSettings()
@@ -80,6 +82,18 @@ class SettingsActivity : Activity() {
             card.addView(option("我执", playerSide))
             forcedSide = Design.SegmentedControl(this)
             card.addView(option("强制轮走方", forcedSide))
+        })
+
+        content.addView(Design.card(this).also { card ->
+            card.addView(Design.label(this, "实时识别"))
+            recognitionInterval = Design.SegmentedControl(this)
+            card.addView(option("识别间隔", recognitionInterval))
+            card.addView(Design.subtitle(this,
+                "每约 1s 整盘重认一次；提示出现后暂停识别，落子后再重认").apply {
+                setPadding(Design.dp(this@SettingsActivity, 2f),
+                    Design.dp(this@SettingsActivity, 8f), 0, 0)
+                setTextColor(Palette.INK_FAINT)
+            })
         })
 
         content.addView(Design.card(this).also { card ->
@@ -171,6 +185,20 @@ class SettingsActivity : Activity() {
                 " · ${settings.engineKind.label}不可用"
             }
 
+        recognitionInterval.submit(
+            AnalysisSettings.RECOGNITION_INTERVALS.map {
+                AnalysisSettings.recognitionIntervalLabel(it)
+            },
+            AnalysisSettings.RECOGNITION_INTERVALS
+                .indexOf(settings.recognitionIntervalMs).coerceAtLeast(0),
+        ) { index ->
+            persist {
+                it.copy(
+                    recognitionIntervalMs = AnalysisSettings.RECOGNITION_INTERVALS[index],
+                )
+            }
+        }
+
         playerSide.submit(
             listOf("自动", "红", "黑"),
             sideIndex(settings.playerSide),
@@ -191,15 +219,23 @@ class SettingsActivity : Activity() {
         }
         liveSwitch.bind(
             "实时标注",
-            "走子后自动把标注跟过去；需一直录屏，耗电/发热更高，" +
-                "也更容易被游戏检测到录屏或辅助",
+            if (settings.trackingMode == TrackingMode.RECOGNITION) {
+                "仅「高亮跟随」模式生效；实时识别用整盘重认与引擎提示"
+            } else {
+                "走子后自动把标注跟过去；需一直录屏，耗电/发热更高，" +
+                    "也更容易被游戏检测到录屏或辅助"
+            },
             settings.liveLabels,
         ) { checked ->
             if (!syncing) persist { it.copy(liveLabels = checked) }
         }
         autoSwitch.bind(
             "自动分析",
-            "对手走完、轮到你时直接用跟踪局面求一手；出错点「分」兜底（需先开实时标注）",
+            if (settings.trackingMode == TrackingMode.RECOGNITION) {
+                "轮到你走时自动用整盘识别局面求一手"
+            } else {
+                "对手走完、轮到你时直接用跟踪局面求一手；出错点「分」兜底（需先开实时标注）"
+            },
             settings.autoAnalyze,
         ) { checked ->
             if (!syncing) persist { it.copy(autoAnalyze = checked) }
