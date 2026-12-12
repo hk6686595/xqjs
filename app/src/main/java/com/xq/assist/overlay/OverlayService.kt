@@ -35,6 +35,7 @@ import com.xq.assist.core.MoveInference
 import com.xq.assist.core.Notation
 import com.xq.assist.core.Pieces
 import com.xq.assist.core.Rules
+import com.xq.assist.core.TurnFallback
 import com.xq.assist.engine.AnalysisSettings
 import com.xq.assist.engine.EngineHolder
 import com.xq.assist.engine.EngineKind
@@ -1664,10 +1665,10 @@ class OverlayService : Service() {
             if (moves == null) {
                 rebuilt = true
                 if (markerTurn == null) {
-                    // 吃子动画/识别误差会让棋局变化无法反推成着法。此时不能信
-                    // 识别器的静态 sideToMove；直接看棋盘变化里出现/离开的棋子
-                    // 属于哪一方。吃子落点只按“新出现的棋子”归走子方。
-                    trackedTurn = turnAfterUnrecognizedChange(
+                    // 吃子动画/识别误差会让棋局变化无法反推成着法。兜底用
+                    // 棋子数量识别吃子：有子被吃就是上一手该走的一方吃子，
+                    // 轮次交给对方；无吃子时只认上一手轮走方的“离开”。
+                    trackedTurn = TurnFallback.afterUnrecognizedChange(
                         prev, result.board, lastTurnSide,
                     ) ?: result.sideToMove
                 }
@@ -1774,36 +1775,11 @@ class OverlayService : Service() {
     }
 
     /**
-     * 无法反推着法时，从棋盘变化里判断走子方并推进轮次。
-     *
-     * 只认「离开」：格子从有子变成空。吃子时被吃那一格是对方子 → 我方子，
-     * 不会算成对方棋子“离开”，这正是吃子后判错轮走的根因；识别噪声把
-     * 某颗子的类型改错不影响占位，也不会制造离开。出现/离开的棋子都同一方
-     * → 轮次交给对方；双方都动过（两步）→ 轮次回到变化前的走子方。
-     */
-    private fun turnAfterUnrecognizedChange(
-        before: Board,
-        after: Board,
-        previousTurn: Int?,
-    ): Int? {
-        val leftSides = HashSet<Int>(2)
-        for (i in 0 until Board.SIZE) {
-            val b = before.at(i)
-            if (b == Pieces.EMPTY) continue
-            if (after.at(i) == Pieces.EMPTY) leftSides.add(Pieces.sideOf(b))
-        }
-        return when (leftSides.size) {
-            1 -> Pieces.otherSide(leftSides.first())
-            else -> previousTurn
-        }
-    }
-
-    /**
      * 从游戏「最后一步」高亮读轮次。
      *
-     * 两个绿色标记里，有棋子的那个是落点（两个都有子时取标记更多的圆环）；
-     * 落点上的棋子属于最后走子方，现在轮到的就是它的对方。这是确定性信号，
-     * 吃子/动画/识别器 sideToMove 偏差都不影响。
+     * 两个绿色标记里，计数少的那个是起点十字，计数多的是落点圆环。
+     * 吃子动画中落点可能还显示被吃的子：先看起点上的棋子（走子方还没
+     * 离开时就在那里），没有再退回落点。这样不会把被吃子当成最后走子方。
      */
     private fun turnFromGameHighlight(
         bitmap: Bitmap,
@@ -1817,17 +1793,17 @@ class OverlayService : Service() {
             .sortedByDescending { markers[it] }
             .take(2)
         if (cells.size < 2) return null
-        val withPiece = cells.filter {
-            board.at(displayToBoard(it, flipped)) != Pieces.EMPTY
-        }
-        val dest = when {
-            withPiece.size == 1 -> withPiece.first()
-            withPiece.size == 2 -> cells.maxByOrNull { markers[it] } ?: return null
+        // 第 1 个是落点圆环（绿色像素多），第 2 个是起点十字。
+        val dest = cells.first()
+        val source = cells.last()
+        val sourcePiece = board.at(displayToBoard(source, flipped))
+        val destPiece = board.at(displayToBoard(dest, flipped))
+        val mover = when {
+            sourcePiece != Pieces.EMPTY -> sourcePiece
+            destPiece != Pieces.EMPTY -> destPiece
             else -> return null
         }
-        val piece = board.at(displayToBoard(dest, flipped))
-        if (piece == Pieces.EMPTY) return null
-        return Pieces.otherSide(Pieces.sideOf(piece))
+        return Pieces.otherSide(Pieces.sideOf(mover))
     }
 
     /** 对手回合：清掉所有提示，不在每一步都弹卡片。 */

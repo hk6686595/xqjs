@@ -1,0 +1,78 @@
+package com.xq.assist.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+/**
+ * 吃子场景的轮走兜底回归。
+ *
+ * 真实画面里吃子动画会让被吃的子先消失：如果把它当成“被吃方走了一步”，
+ * 轮走就会停在吃子方，之后局面不变会一直沿用错误值。
+ */
+class TurnFallbackTest {
+
+    private fun board(vararg placements: Triple<Int, Int, Int>): Board =
+        Board.of(placements.toList())
+
+    private val redRook = Pieces.pieceOf(Pieces.RED, Pieces.ROOK)
+    private val blackPawn = Pieces.pieceOf(Pieces.BLACK, Pieces.PAWN)
+
+    @Test
+    fun `吃子中间帧被吃子先消失，轮次仍交给对方`() {
+        val before = board(Triple(0, 0, redRook), Triple(0, 1, blackPawn))
+        // 动画中：被吃的黑卒已经消失，红车还停在起点
+        val after = board(Triple(0, 0, redRook))
+        assertEquals(
+            Pieces.BLACK,
+            TurnFallback.afterUnrecognizedChange(before, after, Pieces.RED),
+        )
+    }
+
+    @Test
+    fun `吃子动画中落点已换子、起点已空，轮次仍是对方`() {
+        val before = board(Triple(0, 0, redRook), Triple(0, 1, blackPawn))
+        // 动画结束：红车到了落点，黑卒消失
+        val after = board(Triple(0, 1, redRook))
+        assertEquals(
+            Pieces.BLACK,
+            TurnFallback.afterUnrecognizedChange(before, after, Pieces.RED),
+        )
+    }
+
+    @Test
+    fun `被吃方先消失的中间帧不会被当成对方走棋`() {
+        val before = board(Triple(0, 0, redRook), Triple(0, 1, blackPawn))
+        val after = board(Triple(0, 0, redRook))
+        val turn = TurnFallback.afterUnrecognizedChange(before, after, Pieces.RED)
+        // 旧实现返回 RED（吃子方），导致“我吃完仍提示我走”
+        assertEquals(Pieces.BLACK, turn)
+    }
+
+    @Test
+    fun `无吃子的正常一步按走子方推进`() {
+        val before = board(Triple(0, 0, redRook))
+        val after = board(Triple(0, 1, redRook))
+        assertEquals(
+            Pieces.BLACK,
+            TurnFallback.afterUnrecognizedChange(before, after, Pieces.RED),
+        )
+    }
+
+    @Test
+    fun `一帧两步且无吃子时轮次回到上一手走子方`() {
+        val before = board(Triple(0, 0, redRook), Triple(2, 0, blackPawn))
+        val after = board(Triple(0, 1, redRook), Triple(2, 1, blackPawn))
+        assertEquals(
+            Pieces.RED,
+            TurnFallback.afterUnrecognizedChange(before, after, Pieces.RED),
+        )
+    }
+
+    @Test
+    fun `轮走方未知时不猜`() {
+        val before = board(Triple(0, 0, redRook), Triple(0, 1, blackPawn))
+        val after = board(Triple(0, 0, redRook))
+        assertNull(TurnFallback.afterUnrecognizedChange(before, after, null))
+    }
+}
