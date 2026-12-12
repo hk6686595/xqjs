@@ -295,6 +295,13 @@ class OverlayService : Service() {
     /** 连续不确定帧计数：动画中间帧不提交基线，满 2 次才接受重建。 */
     private var uncertainRecognitionStreak = 0
 
+    /**
+     * 时间稳定性闸门的待确认局面：吃子动画/颜色聚类抖动会产生子数跳变的
+     * 中间帧，单帧差分在这种帧上不可靠。只有连续两次识别出同一局面才提交。
+     * 不更新已提交基线 [lastRecognitionBoard]，避免脏帧污染下一轮差分。
+     */
+    private var pendingStableBoard: Board? = null
+
     private var hintWatchThread: HandlerThread? = null
     private var hintWatchHandler: Handler? = null
 
@@ -1066,6 +1073,7 @@ class OverlayService : Service() {
                 lastRecognitionBoard = null
                 lastTurnSide = null
                 uncertainRecognitionStreak = 0
+                pendingStableBoard = null
                 autoAnalysisKey = null
                 if (hasCalibration()) startRecognition() else refreshTriggerLabel()
             }
@@ -1545,6 +1553,7 @@ class OverlayService : Service() {
         lastRecognitionCostMs = 0L
         lastTurnSide = null
         uncertainRecognitionStreak = 0
+        pendingStableBoard = null
         autoAnalysisKey = null
         // 识别期间棋盘上不能有箭头/标注；信息卡在棋盘外，可以保留。
         hintView?.clearBoardOverlay()
@@ -1673,6 +1682,19 @@ class OverlayService : Service() {
                 listOf("识别不可靠 · $lastRecognitionCostMs ms", why),
             )
             return 1000L
+        }
+
+        // 时间稳定性闸门：吃子动画/颜色聚类抖动会产生子数跳变的中间帧，
+        // 任何单帧差分（高亮/infer/子数兜底）在这种帧上都不可靠，旧逻辑
+        // 正是拿这种帧翻转/锁死了轮次。连续两次识别出同一局面才认为动画
+        // 结束；未确认前不推轮次、不更新基线、不弹提示，短周期重看。
+        if (!stableGateConfirmed(result.board)) {
+            Log.i(
+                TAG,
+                "recognition pending-stable pieces=${result.occupied().size} " +
+                    "prevTurn=$lastTurnSide",
+            )
+            return 300L
         }
 
         // 计算变化：先用探针帧在上一基线上做整盘吻合定位（吃子动画中间帧
@@ -1841,6 +1863,33 @@ class OverlayService : Service() {
             if (!isShowing) return@post
             hintView?.setInfo(lines, side, orange)
         }
+    }
+
+    /**
+     * 时间稳定性闸门。
+     *
+     * @return true 表示当前 [board] 是可提交的稳定局面：首帧、与已提交基线
+     *   相同（静止轮询）、或与上一待确认帧相同（连续两次一致，动画已结束）。
+     *   false 表示这是变化后的第一帧、可能是动画/识别中间态，调用方应短延时
+     *   重看，且**不要**更新 [lastRecognitionBoard] / [lastTurnSide]。
+     */
+    private fun stableGateConfirmed(board: Board): Boolean {
+        val committed = lastRecognitionBoard
+        if (committed == null) {
+            pendingStableBoard = null
+            return true
+        }
+        if (committed == board) {
+            pendingStableBoard = null
+            return true
+        }
+        val pending = pendingStableBoard
+        if (pending != null && pending == board) {
+            pendingStableBoard = null
+            return true
+        }
+        pendingStableBoard = board.copy()
+        return false
     }
 
     /**
