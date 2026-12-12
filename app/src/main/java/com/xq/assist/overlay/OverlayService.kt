@@ -1541,8 +1541,11 @@ class OverlayService : Service() {
             val moves = MoveInference.infer(prev, result.board)
             if (moves == null) {
                 rebuilt = true
-                // 突变（悔棋/换页）时轮次只能信识别器推断
-                trackedTurn = result.sideToMove
+                // 吃子动画/识别误差会让棋局变化无法反推成着法。此时不能信
+                // 识别器的静态 sideToMove（吃子后经常仍说「我方回合」）；
+                // 按「上一次轮走方走了一步」推进：我方吃子 → 轮到对方。
+                trackedTurn = lastTurnSide?.let { Pieces.otherSide(it) }
+                    ?: result.sideToMove
             } else if (moves.isNotEmpty()) {
                 var b: Board = prev
                 for (m in moves) {
