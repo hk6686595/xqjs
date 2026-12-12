@@ -1497,22 +1497,32 @@ class OverlayService : Service() {
             prev != null -> "局面未变"
             else -> "已建立基准"
         }
-        setRecognitionInfo(
-            listOf(
-                "识别 ${lastRecognitionCostMs}ms · ${result.occupied().size} 子",
-                change,
-                if (myTurn) "轮到你走" else "轮对方走",
-            ),
-            "实时识别 · " + sideSummary(result, result.sideToMove, perspective),
-        )
-        Log.i(
-            TAG,
-            "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
-                "side=${result.sideToMove} turn=$myTurn move=$lastMoveText rebuilt=$rebuilt",
-        )
-
-        if (myTurn && settings.autoAnalyze) {
-            maybeAutoAnalyse(result, cal)
+        if (myTurn) {
+            // 只有轮到我方时才显示提示：上一手 + 轮到我方 + 引擎结果。
+            setRecognitionInfo(
+                listOf(
+                    "识别 ${lastRecognitionCostMs}ms · ${result.occupied().size} 子",
+                    change,
+                    "轮到你走",
+                ),
+                "实时识别 · " + sideSummary(result, result.sideToMove, perspective),
+            )
+            Log.i(
+                TAG,
+                "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
+                    "side=${result.sideToMove} turn=true move=$lastMoveText rebuilt=$rebuilt",
+            )
+            if (settings.autoAnalyze) {
+                maybeAutoAnalyse(result, cal)
+            }
+        } else {
+            // 对手回合：不显示卡片/箭头/标注，只在后台继续识别等轮到我方。
+            clearRecognitionHint()
+            Log.i(
+                TAG,
+                "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
+                    "side=${result.sideToMove} turn=false move=$lastMoveText rebuilt=$rebuilt",
+            )
         }
         return settings.recognitionIntervalMs
     }
@@ -1521,6 +1531,16 @@ class OverlayService : Service() {
         main.post {
             if (!isShowing) return@post
             hintView?.setInfo(lines, side)
+        }
+    }
+
+    /** 对手回合：清掉所有提示，不在每一步都弹卡片。 */
+    private fun clearRecognitionHint() {
+        overlayExtra = false
+        main.post {
+            if (!isShowing) return@post
+            hintView?.clearBoardOverlay()
+            hintView?.clearCard()
         }
     }
 
@@ -1702,6 +1722,7 @@ class OverlayService : Service() {
         main.post {
             if (!isShowing) return@post
             hintView?.clearBoardOverlay()
+            hintView?.clearCard()
             overlayExtra = false
             // 超时但没有新着：清掉引擎去重键，让同一局面能重新提示
             if (force) autoAnalysisKey = null

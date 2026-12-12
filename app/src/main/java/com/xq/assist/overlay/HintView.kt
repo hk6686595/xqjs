@@ -269,6 +269,16 @@ class HintView(context: Context) : View(context) {
         invalidate()
     }
 
+    /** 清掉右上信息卡（评分/着法/轮走），保留定标与棋盘状态。 */
+    fun clearCard() {
+        scoreText = ""
+        notice = null
+        infoLines = emptyList()
+        sideText = ""
+        overlayDirty = bestMove != null || (showCellLabels && cellGuesses.isNotEmpty())
+        invalidate()
+    }
+
     /** 只收掉箭头与信息卡，保留逐格标注。 */
     fun clearArrows() {
         bestMove = null
