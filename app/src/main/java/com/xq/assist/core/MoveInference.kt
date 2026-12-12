@@ -8,14 +8,19 @@ package com.xq.assist.core
  * 避免把一次误判固化下来。
  *
  * 一次点「分」通常跨越「玩家落子 + 对手应着」两步，所以最多尝试 2 层。
+ *
+ * 两步互不干扰时「先红后黑」与「先黑后红」得到同一终局；此时必须用
+ * 上一帧轮走方指定先行方，否则红先偏差会让黑先吃子场景轮次判反。
  */
 object MoveInference {
 
     /**
+     * @param expectedFirstSide 上一帧已知轮走方；非 null 时先按它找解释，
+     *   找不到才试另一方（轮走本身判错时仍能自纠）。
      * @return 能解释差异的着法序列（1–2 步）；局面完全相同返回空列表；
      *         差异无法用合法着法解释时返回 null。
      */
-    fun infer(before: Board, after: Board): List<Move>? {
+    fun infer(before: Board, after: Board, expectedFirstSide: Int?): List<Move>? {
         if (before == after) return emptyList()
 
         // 一步棋最多改动 2 格（走空位：起点清空、终点落子），两步最多 4 格。
@@ -27,14 +32,20 @@ object MoveInference {
         }
         if (diff.size > 6) return null
 
-        for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+        val sides = when (expectedFirstSide) {
+            Pieces.RED, Pieces.BLACK ->
+                intArrayOf(expectedFirstSide, Pieces.otherSide(expectedFirstSide))
+            else -> intArrayOf(Pieces.RED, Pieces.BLACK)
+        }
+
+        for (side in sides) {
             for (move in Rules.genLegalMoves(before, side)) {
                 if (move.from !in diff || move.to !in diff) continue
                 if (Rules.makeMove(before, move) == after) return listOf(move)
             }
         }
 
-        for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+        for (side in sides) {
             val opponent = Pieces.otherSide(side)
             for (first in Rules.genLegalMoves(before, side)) {
                 if (first.from !in diff || first.to !in diff) continue
@@ -49,4 +60,8 @@ object MoveInference {
         }
         return null
     }
+
+    /** 无轮走先验的旧入口：红先试、黑随后（仅作兜底顺序）。 */
+    fun infer(before: Board, after: Board): List<Move>? =
+        infer(before, after, null)
 }

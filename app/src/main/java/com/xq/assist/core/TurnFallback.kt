@@ -3,12 +3,14 @@ package com.xq.assist.core
 /**
  * 反推不出着法时的轮走兜底。
  *
- * 吃子是轮走最容易判错的场景：被吃的子在动画里可能先消失。若把
- * “有子变成空”直接当成该子一方走了一步，轮走就会判反，而且局面不变时
- * 会一直沿用错误值。这里先用棋子数量判断是否发生吃子：
- *  - 有子被吃（数量减少）：走子方就是上一手该走的一方，轮次交给对方；
- *  - 没有吃子：只有上一手轮走方自己的棋子“离开”才算它走；
- *  - 双方都离开（两步）或没有离开：轮次不变。
+ * 吃子动画中间帧里，被吃的子先消失、走子方未落位，本帧与上一帧的差异
+ * 配不出完整着法。旧实现只看子数减少就翻转轮次：一帧里“吃子+对方
+ * 非吃子步”数量也减 1，但实际走了两步；且 previousTurn 判错时会把错
+ * 放大。现在先按棋子代码配对“离开格 ↔ 出现同代码格”：
+ *  - 配出唯一走子方：轮次交给对方；
+ *  - 配出双方各一步（一帧两步）：轮次回到 previousTurn；
+ *  - 配不出（动画中间帧）：只有被吃子消失、且被吃那方恰是
+ *    otherSide(previousTurn) 时才判 previousTurn 吃子、翻转；其余不动。
  */
 object TurnFallback {
 
@@ -19,27 +21,66 @@ object TurnFallback {
     ): Int? {
         if (previousTurn == null) return null
 
-        // 吃子：被吃子消失只是结果，不能把被吃方当成走子方。
-        // 走子方就是上一手轮走的一方，吃子后轮到它的对方。
-        if (after.pieceCount() < before.pieceCount()) {
-            return Pieces.otherSide(previousTurn)
-        }
-
-        val leftSides = HashSet<Int>(2)
+        // before 有、after 空的格（离开）；after 有、before 空的格（新出现）。
+        // 吃子落点 before 是对方子、after 是走子方子，两边都不算“离开/出现”，
+        // 靠下面的同代码配对（走子方起点离开 ↔ 落点变色）识别。
+        val left = ArrayList<Int>(4)
+        val appeared = ArrayList<Int>(4)
+        val changedPiece = ArrayList<Int>(4)
         for (i in 0 until Board.SIZE) {
             val b = before.at(i)
-            if (b == Pieces.EMPTY) continue
-            if (after.at(i) == Pieces.EMPTY) leftSides.add(Pieces.sideOf(b))
-        }
-        return when {
-            leftSides.size == 1 -> {
-                val left = leftSides.first()
-                // 只认上一手轮走方的离开；另一方棋子消失是吃子中间帧
-                // （被吃子先消失）或识别噪声，不能当成它走了一步。
-                if (left == previousTurn) Pieces.otherSide(left) else previousTurn
+            val a = after.at(i)
+            if (b == a) continue
+            when {
+                b != Pieces.EMPTY && a == Pieces.EMPTY -> left.add(i)
+                a != Pieces.EMPTY && b == Pieces.EMPTY -> appeared.add(i)
+                else -> changedPiece.add(i)
             }
-            // 双方都动过（两步）：轮次回到变化前的走子方。
-            else -> previousTurn
+        }
+
+        // 同代码配对：同一枚棋子离开一格、在另一格以同一代码出现。
+        // 吃子落点 changedPiece 里 after 的代码就是走子方棋子。
+        val movers = HashSet<Int>(2)
+        val usedAppeared = HashSet<Int>()
+        for (cell in left) {
+            val code = before.at(cell)
+            val match = appeared.firstOrNull {
+                it !in usedAppeared && after.at(it) == code
+            }
+            if (match != null) {
+                usedAppeared.add(match)
+                movers.add(Pieces.sideOf(code))
+            }
+        }
+        for (cell in changedPiece) {
+            val a = after.at(cell)
+            val b = before.at(cell)
+            if (a != Pieces.EMPTY && Pieces.sideOf(a) != Pieces.sideOf(b)) {
+                // 异色覆盖：走子方落在这个被吃格上。起点离开应已配对；
+                // 若起点还留着子（动画未完成），这是唯一的走子证据。
+                movers.add(Pieces.sideOf(a))
+            }
+        }
+
+        return when (movers.size) {
+            1 -> Pieces.otherSide(movers.first())
+            2 -> previousTurn
+            else -> {
+                // 配对不出：吃子动画中间帧——只有被吃子消失（left 唯一阵营）
+                // 且数量确实减少。若被吃那方正是 otherSide(previousTurn)，
+                // 说明 previousTurn 刚吃掉它，轮次翻转；否则维持不变，
+                // 等下一帧稳定终局再定，不把中间帧固化为轮次结论。
+                val captured = after.pieceCount() < before.pieceCount()
+                val leftSides = left.map { Pieces.sideOf(before.at(it)) }.toSet()
+                if (captured &&
+                    leftSides.size == 1 &&
+                    leftSides.first() == Pieces.otherSide(previousTurn)
+                ) {
+                    Pieces.otherSide(previousTurn)
+                } else {
+                    previousTurn
+                }
+            }
         }
     }
 }

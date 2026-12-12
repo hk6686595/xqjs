@@ -31,6 +31,7 @@ import com.xq.assist.core.Board
 import com.xq.assist.core.Fen
 import com.xq.assist.core.Iccs
 import com.xq.assist.core.Move
+import com.xq.assist.core.MarkerTurn
 import com.xq.assist.core.MoveInference
 import com.xq.assist.core.Notation
 import com.xq.assist.core.Pieces
@@ -290,6 +291,9 @@ class OverlayService : Service() {
 
     /** 实时识别跟踪到的轮走方：每次按实际走子推进，不依赖识别器的静态推断。 */
     private var lastTurnSide: Int? = null
+
+    /** 连续不确定帧计数：动画中间帧不提交基线，满 2 次才接受重建。 */
+    private var uncertainRecognitionStreak = 0
 
     private var hintWatchThread: HandlerThread? = null
     private var hintWatchHandler: Handler? = null
@@ -1061,6 +1065,7 @@ class OverlayService : Service() {
                 lastRecognition = null
                 lastRecognitionBoard = null
                 lastTurnSide = null
+                uncertainRecognitionStreak = 0
                 autoAnalysisKey = null
                 if (hasCalibration()) startRecognition() else refreshTriggerLabel()
             }
@@ -1539,6 +1544,7 @@ class OverlayService : Service() {
         lastRecognizedMoveText = null
         lastRecognitionCostMs = 0L
         lastTurnSide = null
+        uncertainRecognitionStreak = 0
         autoAnalysisKey = null
         // 识别期间棋盘上不能有箭头/标注；信息卡在棋盘外，可以保留。
         hintView?.clearBoardOverlay()
@@ -1623,10 +1629,19 @@ class OverlayService : Service() {
         }
         val started = System.nanoTime()
         val recognized = recognizeBoardLoop(frame, det, candidates)
-        // 识别帧同时扫游戏「最后一步」高亮：落点上那枚棋子就是最后走子方，
-        // 轮次 = 它的对方。吃子/动画/反推失败都不影响这个确定性信号。
-        val markerTurn = recognized?.let {
-            turnFromGameHighlight(frame, it.second, it.first.board, it.first.flipped)
+        // 游戏「最后一步」高亮用上一帧局面验证着法（MarkerTurn），不再按
+        // 绿色像素多少猜起点/落点——吃子时被吃子格也可能像素更高。
+        val marker = recognized?.let { rec ->
+            val pixels = PixelProbe.scanHighlightMarkers(frame, rec.second)
+            val hit = MarkerTurn.mover(
+                prev = lastRecognitionBoard,
+                after = rec.first.board,
+                markerPixels = pixels,
+                flipped = rec.first.flipped,
+                expectedTurn = lastTurnSide,
+                markMinPixels = PixelProbe.MARK_MIN_PIXELS,
+            )
+            rec to (hit to pixels)
         }
         frame.recycle()
         if (recognized == null) {
@@ -1655,22 +1670,37 @@ class OverlayService : Service() {
             return 1000L
         }
 
-        // 计算变化：识别为准，MoveInference 只负责描述上一手
+        // 计算变化：优先用游戏高亮验证出的着法，其次 MoveInference 反推，
+        // 最后 TurnFallback 配对兜底。三层都不确定时先不提交本帧基线，
+        // 等稳定终局再判，避免动画中间帧被固化、轮次被锁死。
         val prev = lastRecognitionBoard
+        val markerHit = marker?.second?.first
+        val markerPixels = marker?.second?.second
         var lastMoveText: String? = null
-        var rebuilt = false
-        var trackedTurn = markerTurn ?: lastTurnSide ?: result.sideToMove
-        if (prev != null) {
-            val moves = MoveInference.infer(prev, result.board)
+        var turnSource = "static"
+        var trackedTurn = lastTurnSide ?: result.sideToMove
+        var uncertain = false
+        if (markerHit != null) {
+            trackedTurn = Pieces.otherSide(markerHit.mover)
+            turnSource = "marker"
+            lastMoveText = Notation.notate(prev ?: result.board, Move(markerHit.from, markerHit.to))
+                .takeIf { prev != null }
+        } else if (prev != null) {
+            val moves = MoveInference.infer(prev, result.board, lastTurnSide)
             if (moves == null) {
-                rebuilt = true
-                if (markerTurn == null) {
-                    // 吃子动画/识别误差会让棋局变化无法反推成着法。兜底用
-                    // 棋子数量识别吃子：有子被吃就是上一手该走的一方吃子，
-                    // 轮次交给对方；无吃子时只认上一手轮走方的“离开”。
-                    trackedTurn = TurnFallback.afterUnrecognizedChange(
-                        prev, result.board, lastTurnSide,
-                    ) ?: result.sideToMove
+                val fallback = TurnFallback.afterUnrecognizedChange(
+                    prev, result.board, lastTurnSide,
+                )
+                if (fallback == null || fallback == lastTurnSide) {
+                    // 无新证据：可能正处在吃子动画中间帧。本帧不提交，
+                    // 短周期后重看稳定局面；连续两次仍不确定才接受当前轮次，
+                    // 并在日志里明确标 rebuilt，后续可定位。
+                    uncertain = true
+                    trackedTurn = fallback ?: (lastTurnSide ?: result.sideToMove)
+                    turnSource = "uncertain"
+                } else {
+                    trackedTurn = fallback
+                    turnSource = "fallback"
                 }
             } else if (moves.isNotEmpty()) {
                 var b: Board = prev
@@ -1678,28 +1708,42 @@ class OverlayService : Service() {
                     lastMoveText = Notation.notate(b, m)
                     b = Rules.makeMove(b, m)
                 }
-                if (markerTurn == null) {
-                    // 轮次由实际走子推进：第一步的走子方 + 步数奇偶决定最后一步，
-                    // 最后一步的对方就是现在该走的一方。
-                    val firstSide = Pieces.sideOf(prev.at(moves.first().from))
-                    val lastMover = if (moves.size % 2 == 1) {
-                        firstSide
-                    } else {
-                        Pieces.otherSide(firstSide)
-                    }
-                    trackedTurn = Pieces.otherSide(lastMover)
+                val firstSide = Pieces.sideOf(prev.at(moves.first().from))
+                val lastMover = if (moves.size % 2 == 1) {
+                    firstSide
+                } else {
+                    Pieces.otherSide(firstSide)
                 }
+                trackedTurn = Pieces.otherSide(lastMover)
+                turnSource = "infer"
+            } else {
+                turnSource = "same"
             }
-            // moves 为空：局面没变，沿用上一次的轮走方
-        } else if (markerTurn == null) {
+        } else {
             trackedTurn = result.sideToMove
+            turnSource = "static"
         }
-        if (markerTurn != null) trackedTurn = markerTurn
+        if (uncertain) {
+            uncertainRecognitionStreak++
+            if (uncertainRecognitionStreak < 2) {
+                Log.i(
+                    TAG,
+                    "recognition uncertain-source prevTurn=$lastTurnSide " +
+                        "markers=${markerDebug(markerPixels, result)} infer=null",
+                )
+                return 300L
+            }
+            turnSource = "rebuilt"
+        } else {
+            uncertainRecognitionStreak = 0
+        }
+        val rebuilt = turnSource == "rebuilt"
         // 用户手动纠正优先：同一局面以纠正值为准，棋盘一变自动失效。
         val manual = manualTurnOverride
         if (manual != null) {
             if (manual.first == Fen.serialize(result.board, Pieces.RED)) {
                 trackedTurn = manual.second
+                turnSource = "manual"
             } else {
                 manualTurnOverride = null
             }
@@ -1729,7 +1773,8 @@ class OverlayService : Service() {
             Log.i(
                 TAG,
                 "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
-                    "turn=true side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt",
+                    "turn=true side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt " +
+                    turnLogSuffix(turnSource, markerHit, markerPixels, result, prev),
             )
             if (settings.autoAnalyze) {
                 maybeAutoAnalyse(result, cal, trackedTurn)
@@ -1748,7 +1793,8 @@ class OverlayService : Service() {
             Log.i(
                 TAG,
                 "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
-                    "turn=false side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt opponentHint=true",
+                    "turn=false side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt opponentHint=true " +
+                    turnLogSuffix(turnSource, markerHit, markerPixels, result, prev),
             )
             maybeAutoAnalyse(result, cal, trackedTurn, opponentHint = true)
         } else {
@@ -1757,7 +1803,8 @@ class OverlayService : Service() {
             Log.i(
                 TAG,
                 "recognition ${lastRecognitionCostMs}ms pieces=${result.occupied().size} " +
-                    "turn=false side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt",
+                    "turn=false side=$trackedTurn move=$lastMoveText rebuilt=$rebuilt " +
+                    turnLogSuffix(turnSource, markerHit, markerPixels, result, prev),
             )
         }
         return settings.recognitionIntervalMs
@@ -1774,37 +1821,38 @@ class OverlayService : Service() {
         }
     }
 
-    /**
-     * 从游戏「最后一步」高亮读轮次。
-     *
-     * 两个绿色标记里，计数少的那个是起点十字，计数多的是落点圆环。
-     * 吃子动画中落点可能还显示被吃的子：先看起点上的棋子（走子方还没
-     * 离开时就在那里），没有再退回落点。这样不会把被吃子当成最后走子方。
-     */
-    private fun turnFromGameHighlight(
-        bitmap: Bitmap,
-        calibration: Calibration,
-        board: Board,
-        flipped: Boolean,
-    ): Int? {
-        val markers = PixelProbe.scanHighlightMarkers(bitmap, calibration)
-        val cells = (0 until Board.SIZE)
-            .filter { markers[it] >= PixelProbe.MARK_MIN_PIXELS }
-            .sortedByDescending { markers[it] }
-            .take(2)
-        if (cells.size < 2) return null
-        // 第 1 个是落点圆环（绿色像素多），第 2 个是起点十字。
-        val dest = cells.first()
-        val source = cells.last()
-        val sourcePiece = board.at(displayToBoard(source, flipped))
-        val destPiece = board.at(displayToBoard(dest, flipped))
-        val mover = when {
-            sourcePiece != Pieces.EMPTY -> sourcePiece
-            destPiece != Pieces.EMPTY -> destPiece
-            else -> return null
+    /** 轮次判定来源日志：哪一层判的、走子方是谁、标记格像素多少。 */
+    private fun turnLogSuffix(
+        source: String,
+        hit: MarkerTurn.Result?,
+        pixels: IntArray?,
+        result: Recognition,
+        prev: Board?,
+    ): String {
+        val markers = if (pixels == null) {
+            "[]"
+        } else {
+            (0 until Board.SIZE)
+                .filter { pixels[it] >= PixelProbe.MARK_MIN_PIXELS }
+                .sortedByDescending { pixels[it] }
+                .take(4)
+                .joinToString(",") { idx ->
+                    val boardIdx = displayToBoard(idx, result.flipped)
+                    val piece = result.board.at(boardIdx)
+                    val prevPiece = prev?.at(boardIdx) ?: Pieces.EMPTY
+                    "${Board.xOf(boardIdx)},${Board.yOf(boardIdx)}:${pixels[idx]}:" +
+                        "${Pieces.code(piece) ?: "."}/${Pieces.code(prevPiece) ?: "."}"
+                }
         }
-        return Pieces.otherSide(Pieces.sideOf(mover))
+        val mover = hit?.mover?.let { if (it == Pieces.RED) "红" else "黑" } ?: "-"
+        val fromTo = hit?.let {
+            "${Board.xOf(it.from)},${Board.yOf(it.from)}->${Board.xOf(it.to)},${Board.yOf(it.to)}"
+        } ?: "-"
+        return "turnsrc=$source mover=$mover moveIdx=$fromTo markers=[$markers]"
     }
+
+    private fun markerDebug(pixels: IntArray?, result: Recognition): String =
+        turnLogSuffix("uncertain", null, pixels, result, lastRecognitionBoard)
 
     /** 对手回合：清掉所有提示，不在每一步都弹卡片。 */
     private fun clearRecognitionHint() {
@@ -3303,6 +3351,7 @@ class OverlayService : Service() {
         val current = lastTurnSide ?: rec.sideToMove
         val next = Pieces.otherSide(current)
         manualTurnOverride = Fen.serialize(rec.board, Pieces.RED) to next
+        uncertainRecognitionStreak = 0
         stopHintWatch()
         hintView?.clearBoardOverlay()
         hintView?.clearCard()
