@@ -1733,7 +1733,11 @@ class OverlayService : Service() {
                 )
                 return 300L
             }
+            // 连续两帧都不确定：旧实现直接沿用 lastTurnSide，对手明明已走
+            // 也会被锁死在我方回合。改为用当前帧的静态推断（玩家视角/将军
+            // 规则）重判，并在日志里标 rebuilt-static，便于定位。
             turnSource = "rebuilt"
+            trackedTurn = result.sideToMove
         } else {
             uncertainRecognitionStreak = 0
         }
