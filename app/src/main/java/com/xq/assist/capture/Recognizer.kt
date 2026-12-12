@@ -377,6 +377,10 @@ object Recognizer {
         // 「某方 3 匹马」在象棋里不可能（上限 2），几乎必然有一个马其实是象。
         val horseFixed = arbitrateHorseOverCount(resultCells)
 
+        // 立体木质棋子的「象」会被 MLP 高置信误判成「车」（实测 0.99），
+        // 马超量仲裁管不到（车/马数量都不超）。用象点结构单独纠正。
+        val elephantFixed = arbitrateElephantAsRook(resultCells)
+
         // 位置非法的低置信棋子（多为 UI 文字误检）直接丢掉
         val occupiedBefore = resultCells.count { it.piece != Pieces.EMPTY }
         var dropped = false
@@ -399,7 +403,7 @@ object Recognizer {
         val repair = repairOverCounts(resultCells)
         // 修复可能改了 cells（翻阵营 / runner-up / 静默清掉 UI 按钮），
         // 必须按 cells 重建 board，否则被清掉的子仍留在 board 上。
-        if (repair.second || dropped || horseFixed) {
+        if (repair.second || dropped || horseFixed || elephantFixed) {
             val rebuilt = Board.empty()
             for (c in resultCells) {
                 if (c.piece != Pieces.EMPTY) rebuilt.set(c.x, c.y, c.piece)
@@ -1562,6 +1566,52 @@ object Recognizer {
                 victim.confidence = min(victim.confidence, CONFLICT_FIX_MAX_CONF)
                 changed = true
                 if (!over) break
+            }
+        }
+        return changed
+    }
+
+    /**
+     * 纠正「象/相被高置信误判成车」。
+     *
+     * 立体木质棋子的象会被 MLP 以 0.99 级别错判成车，而 NCC/OCR 融合未必
+     * 拉得回；此时车、马数量都不超，[arbitrateHorseOverCount] 不会触发。
+     * 用象棋结构硬约束兜底：
+     *
+     * - 候选是被认成**车**的子，且站在该方 7 个固定象/相点之一；
+     * - 该方象/相不足 2 只（若已有 2 象，象点上的车更可能是真车，不动）；
+     * - 车数量不超过 2（真车超量交给 repairOverCounts，避免重复改）；
+     * - 置信度不高或次优是象/相才动手，避免硬改分类器非常确信的结果。
+     *
+     * 满足时把它改回象/相并压到冲突修复置信度。返回是否改动。
+     */
+    private fun arbitrateElephantAsRook(cells: List<CellGuess>): Boolean {
+        var changed = false
+        for (side in intArrayOf(Pieces.RED, Pieces.BLACK)) {
+            fun count(kind: Int): Int = cells.count {
+                it.piece != Pieces.EMPTY &&
+                    Pieces.sideOf(it.piece) == side &&
+                    Pieces.typeOf(it.piece) == kind
+            }
+            val elephants = count(Pieces.ELEPHANT)
+            val rooks = count(Pieces.ROOK)
+            if (elephants >= Rules.pieceTypeLimit(Pieces.ELEPHANT)) continue
+            if (rooks > Rules.pieceTypeLimit(Pieces.ROOK)) continue
+
+            val candidates = cells.filter { c ->
+                c.piece != Pieces.EMPTY &&
+                    Pieces.sideOf(c.piece) == side &&
+                    Pieces.typeOf(c.piece) == Pieces.ROOK &&
+                    Rules.isElephantPoint(side, c.x, c.y)
+            }
+            for (c in candidates) {
+                val runnerIsElephant = c.runnerUp != Pieces.EMPTY &&
+                    Pieces.typeOf(c.runnerUp) == Pieces.ELEPHANT
+                val lowConf = c.confidence < CONFLICT_FIX_MAX_CONF
+                if (!runnerIsElephant && !lowConf) continue
+                c.piece = Pieces.pieceOf(side, Pieces.ELEPHANT)
+                c.confidence = min(c.confidence, CONFLICT_FIX_MAX_CONF)
+                changed = true
             }
         }
         return changed
