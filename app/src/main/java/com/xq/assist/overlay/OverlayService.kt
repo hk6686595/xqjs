@@ -1515,10 +1515,11 @@ class OverlayService : Service() {
                 }
                 if (!isShowing || editing || busy || !overlayVisible) {
                     next = 500L
-                } else if (overlayExtra) {
-                    // 提示还在：落子监视负责清提示，识别先不跑
-                    next = 300L
                 } else {
+                    // 提示还在也照常识别：抓帧前只临时隐藏棋盘图层。
+                    // 之前这里跳过识别、只等落子监视，而监视会被我们自己画在
+                    // 起点/落点上的箭头干扰，只能等 15s 超时，轮走方长时间
+                    // 停在旧值——这就是“走完仍提示轮到你”的根因。
                     next = recognitionStep()
                 }
             } catch (t: Throwable) {
@@ -1552,6 +1553,12 @@ class OverlayService : Service() {
             return 1500L
         }
 
+        // 提示还在也要继续识别：抓帧前只把棋盘上的箭头/圆圈/标注临时藏起来，
+        // 信息卡保留；识别完立刻恢复。轮走/局面每秒都会刷新，不再依赖两帧
+        // 指纹差——它会被我们自己画在起点/落点上的深色箭头干扰。
+        val hadHint = overlayExtra && autoAnalysisKey != null
+        hintView?.setBoardOverlayVisible(false)
+        try {
         val frame = captureStableFrame(capture, candidates.first()) ?: run {
             setRecognitionInfo(listOf("等待画面稳定…"))
             return 300L
@@ -1687,6 +1694,11 @@ class OverlayService : Service() {
             )
         }
         return settings.recognitionIntervalMs
+        } finally {
+            // 抓帧结束立即恢复提示图层；局面/轮走变了的话，后续的
+            // maybeAutoAnalyse/clearRecognitionHint 会覆盖成新内容。
+            if (hadHint) hintView?.setBoardOverlayVisible(true)
+        }
     }
 
     private fun setRecognitionInfo(
@@ -1703,29 +1715,26 @@ class OverlayService : Service() {
     /**
      * 无法反推着法时，从棋盘变化里判断走子方并推进轮次。
      *
-     * 吃子落点的 before 是对方棋子、after 是走子方棋子，只按 after 的新棋子
-     * 归走子方；起点空出来的棋子也归走子方。出现/离开的棋子都同一方 →
-     * 轮次交给对方；双方都动过（两步）→ 轮次回到变化前的走子方。
+     * 只认「离开」：格子从有子变成空。吃子时被吃那一格是对方子 → 我方子，
+     * 不会算成对方棋子“离开”，这正是吃子后判错轮走的根因；识别噪声把
+     * 某颗子的类型改错不影响占位，也不会制造离开。出现/离开的棋子都同一方
+     * → 轮次交给对方；双方都动过（两步）→ 轮次回到变化前的走子方。
      */
     private fun turnAfterUnrecognizedChange(
         before: Board,
         after: Board,
         previousTurn: Int?,
     ): Int? {
-        val movers = HashSet<Int>(2)
+        val leftSides = HashSet<Int>(2)
         for (i in 0 until Board.SIZE) {
             val b = before.at(i)
-            val a = after.at(i)
-            if (b == a) continue
-            if (a != Pieces.EMPTY) {
-                movers.add(Pieces.sideOf(a))
-            } else if (b != Pieces.EMPTY) {
-                movers.add(Pieces.sideOf(b))
-            }
+            if (b == Pieces.EMPTY) continue
+            if (after.at(i) == Pieces.EMPTY) leftSides.add(Pieces.sideOf(b))
         }
-        if (movers.size == 1) return Pieces.otherSide(movers.first())
-        // 双方都动过：就是两步，轮次回到变化前该走的一方
-        return previousTurn
+        return when (leftSides.size) {
+            1 -> Pieces.otherSide(leftSides.first())
+            else -> previousTurn
+        }
     }
 
     /**

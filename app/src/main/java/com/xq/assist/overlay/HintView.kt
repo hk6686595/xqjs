@@ -47,8 +47,21 @@ class HintView(context: Context) : View(context) {
     var showCellLabels: Boolean = true
     var cellGuesses: List<CellGuess> = emptyList()
 
+    /** 暂时隐藏/恢复棋盘图层（箭头、圆圈、序号、标注、提示条），信息卡不动。 */
+    fun setBoardOverlayVisible(visible: Boolean) {
+        if (boardOverlayHidden == !visible) return
+        boardOverlayHidden = !visible
+        invalidate()
+    }
+
     /** 对方回合的分析提示用橙色，和己方回合的青色区分开。 */
     var orangeHint: Boolean = false
+
+    /**
+     * 实时识别抓帧前把棋盘上的箭头/圆圈/标注临时藏起来，信息卡保留。
+     * 只影响绘制，不清数据；识别完还能原样恢复。
+     */
+    private var boardOverlayHidden = false
 
     /** 微调模式：只画网格与角点，供用户拖动对齐。 */
     var editing: Boolean = false
@@ -179,6 +192,8 @@ class HintView(context: Context) : View(context) {
         this.infoLines = infoLines
         this.sideText = sideText
         this.orangeHint = orange
+        // 新提示出现，棋盘图层重新可见
+        this.boardOverlayHidden = false
         // 定标修正只在识别成功时才有新值，其余调用沿用上一次
         if (fit != null) this.gridFit = fit
         // 传 null 表示「保留现有标注」，传空列表表示「清空」。
@@ -365,44 +380,46 @@ class HintView(context: Context) : View(context) {
 
         drawInfoPanel(canvas, cell)
 
-        val move = bestMove
-        if (move != null) {
-            val start = gridPoint(move.fromX, move.fromY)
-            val end = gridPoint(move.toX, move.toY)
-            if (start != null && end != null) {
-                for ((index, pv) in pvMoves.take(3).withIndex()) {
-                    val a = gridPoint(pv.fromX, pv.fromY) ?: continue
-                    val b = gridPoint(pv.toX, pv.toY) ?: continue
-                    altPaint.strokeWidth = cell * (0.045f - index * 0.005f)
-                    drawArrow(canvas, a, b, altPaint, cell * 0.03f, null)
-                }
+        if (!boardOverlayHidden) {
+            val move = bestMove
+            if (move != null) {
+                val start = gridPoint(move.fromX, move.fromY)
+                val end = gridPoint(move.toX, move.toY)
+                if (start != null && end != null) {
+                    for ((index, pv) in pvMoves.take(3).withIndex()) {
+                        val a = gridPoint(pv.fromX, pv.fromY) ?: continue
+                        val b = gridPoint(pv.toX, pv.toY) ?: continue
+                        altPaint.strokeWidth = cell * (0.045f - index * 0.005f)
+                        drawArrow(canvas, a, b, altPaint, cell * 0.03f, null)
+                    }
 
-                arrowPaint.strokeWidth = cell * 0.075f
-                // 圈只负责「套住」棋子，不要留出一圈明显的环。
-                // 实测棋子直径约 1.10 格宽（圆盘几乎贴着格子边）。原来半径
-                // 0.62 时圈比棋子大 13%，再叠上 0.05 的描边外扩到 1.29 格，
-                // 视觉上像是给棋子加了个粗框，还会擦到相邻格的边。
-                // 收到 0.56（直径 1.12）：描边一半压在棋子边缘上，紧贴又不
-                // 越格；光晕只比环大一点点，保持原来的柔和感。
-                canvas.drawCircle(start.x, start.y, cell * 0.60f, glowPaint)
-                canvas.drawCircle(end.x, end.y, cell * 0.60f, glowPaint)
-                ringPaint.strokeWidth = cell * 0.045f
-                canvas.drawCircle(start.x, start.y, cell * 0.56f, ringPaint)
-                canvas.drawCircle(end.x, end.y, cell * 0.56f, ringPaint)
-                drawArrow(canvas, start, end, arrowPaint, cell * 0.05f, headPaint)
+                    arrowPaint.strokeWidth = cell * 0.075f
+                    // 圈只负责「套住」棋子，不要留出一圈明显的环。
+                    // 实测棋子直径约 1.10 格宽（圆盘几乎贴着格子边）。原来半径
+                    // 0.62 时圈比棋子大 13%，再叠上 0.05 的描边外扩到 1.29 格，
+                    // 视觉上像是给棋子加了个粗框，还会擦到相邻格的边。
+                    // 收到 0.56（直径 1.12）：描边一半压在棋子边缘上，紧贴又不
+                    // 越格；光晕只比环大一点点，保持原来的柔和感。
+                    canvas.drawCircle(start.x, start.y, cell * 0.60f, glowPaint)
+                    canvas.drawCircle(end.x, end.y, cell * 0.60f, glowPaint)
+                    ringPaint.strokeWidth = cell * 0.045f
+                    canvas.drawCircle(start.x, start.y, cell * 0.56f, ringPaint)
+                    canvas.drawCircle(end.x, end.y, cell * 0.56f, ringPaint)
+                    drawArrow(canvas, start, end, arrowPaint, cell * 0.05f, headPaint)
 
-                drawStepBadge(canvas, end, cell, "1")
-                for ((index, pv) in pvMoves.take(3).withIndex()) {
-                    val p = gridPoint(pv.toX, pv.toY) ?: continue
-                    drawStepBadge(canvas, p, cell, (index + 2).toString())
+                    drawStepBadge(canvas, end, cell, "1")
+                    for ((index, pv) in pvMoves.take(3).withIndex()) {
+                        val p = gridPoint(pv.toX, pv.toY) ?: continue
+                        drawStepBadge(canvas, p, cell, (index + 2).toString())
+                    }
                 }
             }
+
+            // 棋子右下角的「棋名 + 置信度」标注（与 PC 端截图标注一致）
+            drawCellLabels(canvas, cell)
+
+            notice?.let { drawNotice(canvas, it, cell) }
         }
-
-        // 棋子右下角的「棋名 + 置信度」标注（与 PC 端截图标注一致）
-        drawCellLabels(canvas, cell)
-
-        notice?.let { drawNotice(canvas, it, cell) }
     }
 
     /**
