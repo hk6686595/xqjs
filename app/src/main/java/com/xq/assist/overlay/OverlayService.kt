@@ -186,6 +186,20 @@ class OverlayService : Service() {
     private var labelChipParams: WindowManager.LayoutParams? = null
 
     /**
+     * 「轮」纠错圆片：实时识别模式下与标注共用第 1 个位置。
+     * 轮走判错时点一下翻到另一方，同一局面以手动为准，走子后自动失效。
+     */
+    private var turnChip: TextView? = null
+    private var turnChipParams: WindowManager.LayoutParams? = null
+
+    /**
+     * 手动轮走纠正：key = 局面（忽略轮走的 FEN），value = 纠正后的轮走方。
+     * 只对同一局面生效；棋盘一变化就清除，恢复自动判断。
+     */
+    @Volatile
+    private var manualTurnOverride: Pair<String, Int>? = null
+
+    /**
      * 「切引擎」圆片。
      *
      * 与轮走方/标注并排，跟着「分」一起移动。两个引擎按 皮卡鱼 ↔ 象眼
@@ -567,6 +581,30 @@ class OverlayService : Service() {
         }
         manager.addView(label, lp)
 
+        // 「轮」纠错圆片：和标注共用第 1 个位置（实时识别显示它，高亮跟随
+        // 显示标注）。轮走判错时点一下把当前局面的轮走翻过来，立刻重算。
+        val turn = TextView(this).apply {
+            text = "轮"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setBackground(circleBackground(Color.rgb(76, 122, 107)))
+            setOnTouchListener(ChipDragTouch { flipTrackedTurn() })
+        }
+        val tcp = WindowManager.LayoutParams(
+            chipSize, chipSize,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = chipLeftFor(tp, 1)
+            y = chipTopFor(tp)
+        }
+        manager.addView(turn, tcp)
+
         // 第三个圆片：切引擎。与轮走方/标注**并排**排在同一侧，跟随「分」
         // 一起移动 —— 三个圆片贴边时同侧翻边，手指不用在两处之间跳。
         val engineBtn = TextView(this).apply {
@@ -644,6 +682,8 @@ class OverlayService : Service() {
         sideChipParams = cp
         labelChip = label
         labelChipParams = lp
+        turnChip = turn
+        turnChipParams = tcp
         engineChip = engineBtn
         engineChipParams = ep
         pauseChip = pauseBtn
@@ -696,6 +736,7 @@ class OverlayService : Service() {
             trigger?.let { runCatching { manager.removeView(it) } }
             sideChip?.let { runCatching { manager.removeView(it) } }
             labelChip?.let { runCatching { manager.removeView(it) } }
+            turnChip?.let { runCatching { manager.removeView(it) } }
             engineChip?.let { runCatching { manager.removeView(it) } }
             pauseChip?.let { runCatching { manager.removeView(it) } }
             opponentChip?.let { runCatching { manager.removeView(it) } }
@@ -708,6 +749,8 @@ class OverlayService : Service() {
         sideChipParams = null
         labelChip = null
         labelChipParams = null
+        turnChip = null
+        turnChipParams = null
         engineChip = null
         engineChipParams = null
         pauseChip = null
@@ -836,6 +879,11 @@ class OverlayService : Service() {
             val lp = labelChipParams
             if (lp != null) runCatching { manager.addView(l, lp) }
         }
+        val tc = turnChip
+        if (tc != null && tc.parent == null && !tc.isAttachedToWindow) {
+            val tcp = turnChipParams
+            if (tcp != null) runCatching { manager.addView(tc, tcp) }
+        }
         val ec = engineChip
         if (ec != null && ec.parent == null && !ec.isAttachedToWindow) {
             val ep = engineChipParams
@@ -886,6 +934,14 @@ class OverlayService : Service() {
         } else {
             View.GONE
         }
+        // 「轮」纠错只在实时识别模式显示，和标注共用第 1 个位置。
+        turnChip?.visibility = if (
+            v == View.VISIBLE && settings.trackingMode == TrackingMode.RECOGNITION
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         // 引擎圆片同样跟着收起：游戏切到后台时留一个孤零零的圆片没有意义。
         engineChip?.visibility = v
         pauseChip?.visibility = v
@@ -928,6 +984,10 @@ class OverlayService : Service() {
         val oc = opponentChip
         if (oc != null && oc.parent == null && !oc.isAttachedToWindow) {
             opponentChipParams?.let { runCatching { manager.addView(oc, it) } }
+        }
+        val tc = turnChip
+        if (tc != null && tc.parent == null && !tc.isAttachedToWindow) {
+            turnChipParams?.let { runCatching { manager.addView(tc, it) } }
         }
         // 抓帧时摘过窗口，这里挂回去要同步状态，否则前台联动会以为还没挂。
         // addView 失败时 runCatching 会静默，因此按「视图已挂载」这一事实
@@ -1634,6 +1694,15 @@ class OverlayService : Service() {
             trackedTurn = result.sideToMove
         }
         if (markerTurn != null) trackedTurn = markerTurn
+        // 用户手动纠正优先：同一局面以纠正值为准，棋盘一变自动失效。
+        val manual = manualTurnOverride
+        if (manual != null) {
+            if (manual.first == Fen.serialize(result.board, Pieces.RED)) {
+                trackedTurn = manual.second
+            } else {
+                manualTurnOverride = null
+            }
+        }
         lastRecognitionBoard = result.board.copy()
         lastRecognizedMoveText = lastMoveText
         lastTurnSide = trackedTurn
@@ -2318,6 +2387,7 @@ class OverlayService : Service() {
             engineChip?.let { runCatching { manager.removeView(it) } }
             pauseChip?.let { runCatching { manager.removeView(it) } }
             opponentChip?.let { runCatching { manager.removeView(it) } }
+            turnChip?.let { runCatching { manager.removeView(it) } }
         }
         overlayExtra = false
 
@@ -2458,6 +2528,7 @@ class OverlayService : Service() {
             engineChip?.let { runCatching { manager.removeView(it) } }
             pauseChip?.let { runCatching { manager.removeView(it) } }
             opponentChip?.let { runCatching { manager.removeView(it) } }
+            turnChip?.let { runCatching { manager.removeView(it) } }
         }
         // 悬浮层已从合成里摘掉：这一帧是干净的，跟随可以恢复占位对比。
         overlayExtra = false
@@ -3244,6 +3315,38 @@ class OverlayService : Service() {
         Log.i(TAG, "opponent hints=${settings.opponentHints}")
     }
 
+    /**
+     * 手动纠正轮走：以当前识别局面为准，把轮走方翻到另一方。
+     * 同一局面内手动优先于高亮/MoveInference；棋盘一变就自动失效。
+     */
+    private fun flipTrackedTurn() {
+        val rec = lastRecognition ?: run {
+            toast("还没有识别结果，点「识」先识别一次")
+            return
+        }
+        val current = lastTurnSide ?: rec.sideToMove
+        val next = Pieces.otherSide(current)
+        manualTurnOverride = Fen.serialize(rec.board, Pieces.RED) to next
+        stopHintWatch()
+        hintView?.clearBoardOverlay()
+        hintView?.clearCard()
+        overlayExtra = false
+        cancelAutoAnalysis()
+        autoAnalysisKey = null
+        // 立即按纠正后的轮走再跑一次识别/自动分析
+        if (recognitionRunning) {
+            recognitionHandler?.removeCallbacksAndMessages(null)
+            recognitionHandler?.post(recognitionTick)
+        } else {
+            startRecognition()
+        }
+        trigger?.text = "…"
+        main.postDelayed({ if (!editing && !busy) refreshTriggerLabel() }, 1200L)
+        val mine = bottomSide(rec) == next
+        toast(if (mine) "已纠正：轮到你走" else "已纠正：轮到对方走")
+        Log.i(TAG, "manual turn override turn=$next")
+    }
+
     private fun applyLabelChipLook(chip: TextView, on: Boolean) {
         chip.text = labelChipText(on)
         chip.setBackground(circleBackground(labelChipColor(on)))
@@ -3308,6 +3411,7 @@ class OverlayService : Service() {
         }
         sideChip?.visibility = View.GONE
         labelChip?.visibility = View.GONE
+        turnChip?.visibility = View.GONE
         trigger?.text = "存"
         toast("拖动网格对齐棋盘（双指缩放），点「存」保存；长按「存」取消")
     }
@@ -3343,6 +3447,13 @@ class OverlayService : Service() {
         }
         sideChip?.visibility = if (overlayVisible) View.VISIBLE else View.GONE
         labelChip?.visibility = if (overlayVisible) View.VISIBLE else View.GONE
+        turnChip?.visibility = if (
+            overlayVisible && settings.trackingMode == TrackingMode.RECOGNITION
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         refreshTriggerLabel()
     }
 
@@ -3549,6 +3660,11 @@ class OverlayService : Service() {
             lp.y = chipTopFor(params)
             runCatching { labelChip?.let { manager.updateViewLayout(it, lp) } }
         }
+        turnChipParams?.let { tcp ->
+            tcp.x = chipLeftFor(params, 1)
+            tcp.y = chipTopFor(params)
+            runCatching { turnChip?.let { manager.updateViewLayout(it, tcp) } }
+        }
         engineChipParams?.let { ep ->
             ep.x = chipLeftFor(params, 2)
             ep.y = chipTopFor(params)
@@ -3583,6 +3699,12 @@ class OverlayService : Service() {
         moveAll(manager)
         // 实时识别模式的标注只在提示时出现，常驻圆片隐藏。
         labelChip?.visibility = if (overlayVisible && !recognition) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+        // 「轮」纠错只在实时识别模式显示（和标注共用第 1 个位置）。
+        turnChip?.visibility = if (overlayVisible && recognition) {
             View.VISIBLE
         } else {
             View.GONE
