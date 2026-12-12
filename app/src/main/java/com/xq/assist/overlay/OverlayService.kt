@@ -72,8 +72,8 @@ class OverlayService : Service() {
          */
         private const val LIVE_INTERVAL_MS = 100L
 
-        /** 「分」旁边并排的圆片数量：轮走方 / 棋子标注 / 切换引擎。 */
-        private const val CHIP_SLOTS = 3
+        /** 「分」旁边并排的圆片数量：轮走方 / 棋子标注 / 切换引擎 / 暂停识别。 */
+        private const val CHIP_SLOTS = 4
 
         /**
          * 按钮底色透明度：50%。
@@ -193,6 +193,19 @@ class OverlayService : Service() {
      */
     private var engineChip: TextView? = null
     private var engineChipParams: WindowManager.LayoutParams? = null
+
+    /**
+     * 「暂停自动识别」圆片。
+     *
+     * 点一下停止自动跟随/整盘识别与自动提示，用户可以自己走棋；
+     * 再点一下恢复。手动「分」/「识」仍可用。
+     */
+    private var pauseChip: TextView? = null
+    private var pauseChipParams: WindowManager.LayoutParams? = null
+
+    /** 自动识别/提示是否被用户暂停。 */
+    @Volatile
+    private var trackingPaused = false
 
     @Volatile
     private var detector: YoloDetector? = null
@@ -565,6 +578,29 @@ class OverlayService : Service() {
         }
         manager.addView(engineBtn, ep)
 
+        // 第四个圆片：暂停/恢复自动识别与提示。点「停」后可以自己走棋，
+        // 再点「开」恢复；手动「分」/「识」不受影响。
+        val pauseBtn = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setOnTouchListener(ChipDragTouch { toggleTrackingPaused() })
+            applyPauseChipLook(this)
+        }
+        val pp = WindowManager.LayoutParams(
+            chipSize, chipSize,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = chipLeftFor(tp, 3)
+            y = chipTopFor(tp)
+        }
+        manager.addView(pauseBtn, pp)
+
         hintView = hint
         hintParams = hp
         trigger = button
@@ -575,6 +611,8 @@ class OverlayService : Service() {
         labelChipParams = lp
         engineChip = engineBtn
         engineChipParams = ep
+        pauseChip = pauseBtn
+        pauseChipParams = pp
         isShowing = true
         overlayAttached = true
         overlayVisible = true
@@ -622,6 +660,7 @@ class OverlayService : Service() {
             sideChip?.let { runCatching { manager.removeView(it) } }
             labelChip?.let { runCatching { manager.removeView(it) } }
             engineChip?.let { runCatching { manager.removeView(it) } }
+            pauseChip?.let { runCatching { manager.removeView(it) } }
         }
         hintView = null
         trigger = null
@@ -633,6 +672,8 @@ class OverlayService : Service() {
         labelChipParams = null
         engineChip = null
         engineChipParams = null
+        pauseChip = null
+        pauseChipParams = null
         isShowing = false
         overlayAttached = false
         overlayVisible = true
@@ -760,6 +801,11 @@ class OverlayService : Service() {
             val ep = engineChipParams
             if (ep != null) runCatching { manager.addView(ec, ep) }
         }
+        val pc = pauseChip
+        if (pc != null && pc.parent == null && !pc.isAttachedToWindow) {
+            val pp = pauseChipParams
+            if (pp != null) runCatching { manager.addView(pc, pp) }
+        }
         overlayAttached = ok
         if (ok) {
             applyOverlayVisibility()
@@ -797,6 +843,7 @@ class OverlayService : Service() {
         }
         // 引擎圆片同样跟着收起：游戏切到后台时留一个孤零零的圆片没有意义。
         engineChip?.visibility = v
+        pauseChip?.visibility = v
     }
 
     private fun reattachAfterCapture(
@@ -820,6 +867,10 @@ class OverlayService : Service() {
         val ec = engineChip
         if (ec != null && ec.parent == null && !ec.isAttachedToWindow) {
             engineChipParams?.let { runCatching { manager.addView(ec, it) } }
+        }
+        val pc = pauseChip
+        if (pc != null && pc.parent == null && !pc.isAttachedToWindow) {
+            pauseChipParams?.let { runCatching { manager.addView(pc, it) } }
         }
         // 抓帧时摘过窗口，这里挂回去要同步状态，否则前台联动会以为还没挂。
         // addView 失败时 runCatching 会静默，因此按「视图已挂载」这一事实
@@ -880,6 +931,12 @@ class OverlayService : Service() {
         stopHintWatch()
         hintView?.clearBoardOverlay()
         overlayExtra = false
+        if (trackingPaused) {
+            // 用户手动暂停：保持悬浮层但不再自动识别/提示
+            hintView?.clearCard()
+            refreshTriggerLabel()
+            return
+        }
         if (settings.trackingMode == TrackingMode.RECOGNITION) {
             if (hintView != null) {
                 hintView?.showCellLabels = settings.showCellLabels
@@ -1738,6 +1795,12 @@ class OverlayService : Service() {
             analyseNow()
             return
         }
+        // 手动点「识」视为要一次提示：若之前暂停，顺手恢复自动识别
+        if (trackingPaused) {
+            trackingPaused = false
+            pauseChip?.let { applyPauseChipLook(it) }
+            toast("已恢复自动识别")
+        }
         stopHintWatch()
         hintView?.clearBoardOverlay()
         overlayExtra = false
@@ -1788,6 +1851,7 @@ class OverlayService : Service() {
      * 识别只在用户点「分」时作为兜底；这里的局面来自逐手验证过的跟踪棋盘。
      */
     private fun maybeAutoAnalyse(recognition: Recognition, calibration: Calibration) {
+        if (trackingPaused) return
         if (!settings.autoAnalyze) return
         if (settings.trackingMode == TrackingMode.HIGHLIGHT && !settings.liveLabels) return
         if (settings.trackingMode == TrackingMode.HIGHLIGHT && livePaused) return
@@ -2054,6 +2118,7 @@ class OverlayService : Service() {
             if (removedChip != null) runCatching { manager.removeView(removedChip) }
             if (removedLabel != null) runCatching { manager.removeView(removedLabel) }
             engineChip?.let { runCatching { manager.removeView(it) } }
+            pauseChip?.let { runCatching { manager.removeView(it) } }
         }
         overlayExtra = false
 
@@ -2192,6 +2257,7 @@ class OverlayService : Service() {
             if (removedLabel != null) runCatching { manager.removeView(removedLabel) }
             // 引擎圆片贴在屏幕左边缘，会压住棋盘左侧那几列，抓帧前必须一起摘掉。
             engineChip?.let { runCatching { manager.removeView(it) } }
+            pauseChip?.let { runCatching { manager.removeView(it) } }
         }
         // 悬浮层已从合成里摘掉：这一帧是干净的，跟随可以恢复占位对比。
         overlayExtra = false
@@ -2911,6 +2977,38 @@ class OverlayService : Service() {
         )
     }
 
+    /** 暂停圆片：「停」= 自动识别开着；「开」= 已暂停。 */
+    private fun applyPauseChipLook(chip: TextView) {
+        val paused = trackingPaused
+        chip.text = if (paused) "开" else "停"
+        chip.setBackground(
+            circleBackground(
+                if (paused) Color.rgb(120, 92, 64) else Color.rgb(76, 122, 107),
+            ),
+        )
+        chip.alpha = if (paused) 0.72f else 1f
+    }
+
+    /** 暂停/恢复自动识别与提示；手动「分」/「识」仍可用。 */
+    private fun toggleTrackingPaused() {
+        trackingPaused = !trackingPaused
+        pauseChip?.let { applyPauseChipLook(it) }
+        if (trackingPaused) {
+            stopLive()
+            stopRecognition()
+            stopHintWatch()
+            cancelAutoAnalysis()
+            overlayExtra = false
+            hintView?.clearBoardOverlay()
+            hintView?.clearCard()
+            toast("已暂停自动识别与提示，可以自己走棋；再点「开」恢复")
+        } else {
+            toast("已恢复自动识别")
+            restartTrackingIfNeeded()
+        }
+        Log.i(TAG, "tracking paused=$trackingPaused")
+    }
+
     private fun applyLabelChipLook(chip: TextView, on: Boolean) {
         chip.text = labelChipText(on)
         chip.setBackground(circleBackground(labelChipColor(on)))
@@ -3220,6 +3318,11 @@ class OverlayService : Service() {
             ep.x = chipLeftFor(params, 2)
             ep.y = chipTopFor(params)
             runCatching { engineChip?.let { manager.updateViewLayout(it, ep) } }
+        }
+        pauseChipParams?.let { pp ->
+            pp.x = chipLeftFor(params, 3)
+            pp.y = chipTopFor(params)
+            runCatching { pauseChip?.let { manager.updateViewLayout(it, pp) } }
         }
     }
 
