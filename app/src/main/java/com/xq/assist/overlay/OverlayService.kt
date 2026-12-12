@@ -1643,6 +1643,11 @@ class OverlayService : Service() {
             )
             rec to (hit to pixels)
         }
+        // 同一帧的探针：供 LiveTracker 在上一基线上定位着法。
+        // 帧已 recycle 前必须取完。
+        val probe = recognized?.let { rec ->
+            runCatching { settings.gameSource.probeFrame(frame, rec.second) }.getOrNull()
+        }
         frame.recycle()
         if (recognized == null) {
             setRecognitionInfo(listOf("识别不可靠", "请检查定标或画面"))
@@ -1670,17 +1675,30 @@ class OverlayService : Service() {
             return 1000L
         }
 
-        // 计算变化：优先用游戏高亮验证出的着法，其次 MoveInference 反推，
-        // 最后 TurnFallback 配对兜底。三层都不确定时先不提交本帧基线，
-        // 等稳定终局再判，避免动画中间帧被固化、轮次被锁死。
+        // 计算变化：先用探针帧在上一基线上做整盘吻合定位（吃子动画中间帧
+        // 也能咬住），再退回高亮验证 / MoveInference / TurnFallback。
+        // 探针定位是高亮跟随已验证过的路径（LiveTracker.locate），
+        // 实时识别只是识别间隔更大，所以第一层就用它。
         val prev = lastRecognitionBoard
+        val probeHit = probeLocate(prev, result, cal, probe)
         val markerHit = marker?.second?.first
         val markerPixels = marker?.second?.second
         var lastMoveText: String? = null
         var turnSource = "static"
         var trackedTurn = lastTurnSide ?: result.sideToMove
         var uncertain = false
-        if (markerHit != null) {
+        if (probeHit != null && prev != null) {
+            val moves = probeHit.moves
+            var b: Board = prev
+            for (m in moves) {
+                lastMoveText = Notation.notate(b, m)
+                b = Rules.makeMove(b, m)
+            }
+            val firstSide = Pieces.sideOf(prev.at(moves.first().from))
+            val lastMover = if (moves.size % 2 == 1) firstSide else Pieces.otherSide(firstSide)
+            trackedTurn = Pieces.otherSide(lastMover)
+            turnSource = "probe"
+        } else if (markerHit != null) {
             trackedTurn = Pieces.otherSide(markerHit.mover)
             turnSource = "marker"
             lastMoveText = Notation.notate(prev ?: result.board, Move(markerHit.from, markerHit.to))
@@ -1823,6 +1841,70 @@ class OverlayService : Service() {
             if (!isShowing) return@post
             hintView?.setInfo(lines, side, orange)
         }
+    }
+
+    /**
+     * 用同帧探针在上一基线上定位着法（复用高亮跟随的 LiveTracker）。
+     *
+     * 定位成功且着法落到当前识别局面才采用；参考库每轮用当前帧刷新，
+     * 保证探针签名与本盘棋子一致。帧差格子按「基线 vs 当前识别」占位算，
+     * 吃子时落点不变但字形变，会进 changedCells 供救援消歧。
+     */
+    private fun probeLocate(
+        prev: Board?,
+        result: Recognition,
+        calibration: Calibration,
+        probe: PixelProbe.FrameProbe?,
+    ): LiveTracker.Located? {
+        if (prev == null || probe == null) return null
+        if (prev == result.board) return null
+        val refs = liveRefs ?: LiveTracker.buildRefs(result.board, probe, result.flipped)
+            .also { liveRefs = it }
+        if (refs.isEmpty) return null
+
+        val flipped = result.flipped
+        fun normalize(index: Int): Int {
+            if (!flipped) return index
+            return Board.index(
+                Board.COLS - 1 - Board.xOf(index),
+                Board.ROWS - 1 - Board.yOf(index),
+            )
+        }
+        val left = HashSet<Int>()
+        val arrived = HashSet<Int>()
+        val changed = HashSet<Int>()
+        val source = settings.gameSource
+        for (display in 0 until Board.SIZE) {
+            val norm = normalize(display)
+            val expected = prev.at(norm) != Pieces.EMPTY
+            val actual = source.probeOccupied(probe.cells[display])
+            if (expected && !actual) left.add(norm)
+            else if (!expected && actual) arrived.add(norm)
+            if (prev.at(norm) != result.board.at(norm)) changed.add(norm)
+        }
+        changed.addAll(left)
+        changed.addAll(arrived)
+
+        val located = LiveTracker.locate(
+            board = prev,
+            flipped = flipped,
+            probe = probe,
+            refs = refs,
+            source = source,
+            changed = true,
+            sideToMove = lastTurnSide ?: -1,
+            leftCells = left,
+            arrivedCells = arrived,
+            changedCells = changed,
+        ) ?: return null
+        if (located.moves.isEmpty()) return null
+        // 定位着法必须落到当前识别局面，否则是动画中间帧的误定位。
+        var b: Board = prev
+        for (m in located.moves) b = Rules.makeMove(b, m)
+        if (b != result.board) return null
+        // 定位成功：把当前帧补进参考库，后续帧的探针比对更稳。
+        liveRefs = LiveTracker.absorb(result.board, flipped, probe, refs, source)
+        return located
     }
 
     /** 轮次判定来源日志：哪一层判的、走子方是谁、标记格像素多少。 */
