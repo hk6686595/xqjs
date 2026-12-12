@@ -1542,10 +1542,11 @@ class OverlayService : Service() {
             if (moves == null) {
                 rebuilt = true
                 // 吃子动画/识别误差会让棋局变化无法反推成着法。此时不能信
-                // 识别器的静态 sideToMove（吃子后经常仍说「我方回合」）；
-                // 按「上一次轮走方走了一步」推进：我方吃子 → 轮到对方。
-                trackedTurn = lastTurnSide?.let { Pieces.otherSide(it) }
-                    ?: result.sideToMove
+                // 识别器的静态 sideToMove；直接看棋盘变化里出现/离开的棋子
+                // 属于哪一方。吃子落点只按“新出现的棋子”归走子方。
+                trackedTurn = turnAfterUnrecognizedChange(
+                    prev, result.board, lastTurnSide,
+                ) ?: result.sideToMove
             } else if (moves.isNotEmpty()) {
                 var b: Board = prev
                 for (m in moves) {
@@ -1614,6 +1615,34 @@ class OverlayService : Service() {
             if (!isShowing) return@post
             hintView?.setInfo(lines, side)
         }
+    }
+
+    /**
+     * 无法反推着法时，从棋盘变化里判断走子方并推进轮次。
+     *
+     * 吃子落点的 before 是对方棋子、after 是走子方棋子，只按 after 的新棋子
+     * 归走子方；起点空出来的棋子也归走子方。出现/离开的棋子都同一方 →
+     * 轮次交给对方；双方都动过（两步）→ 轮次回到变化前的走子方。
+     */
+    private fun turnAfterUnrecognizedChange(
+        before: Board,
+        after: Board,
+        previousTurn: Int?,
+    ): Int? {
+        val movers = HashSet<Int>(2)
+        for (i in 0 until Board.SIZE) {
+            val b = before.at(i)
+            val a = after.at(i)
+            if (b == a) continue
+            if (a != Pieces.EMPTY) {
+                movers.add(Pieces.sideOf(a))
+            } else if (b != Pieces.EMPTY) {
+                movers.add(Pieces.sideOf(b))
+            }
+        }
+        if (movers.size == 1) return Pieces.otherSide(movers.first())
+        // 双方都动过：就是两步，轮次回到变化前该走的一方
+        return previousTurn
     }
 
     /** 对手回合：清掉所有提示，不在每一步都弹卡片。 */
