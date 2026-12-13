@@ -29,8 +29,8 @@ android {
         applicationId = "com.xq.assist"
         minSdk = 29
         targetSdk = 36
-        versionCode = 68
-        versionName = "0.12.1"
+        versionCode = 69
+        versionName = "0.12.2"
 
         buildConfigField("String", "MANTLE_NAMESPACE", "\"$mantleNamespace\"")
         buildConfigField("String", "MANTLE_KEY", "\"$mantleKey\"")
