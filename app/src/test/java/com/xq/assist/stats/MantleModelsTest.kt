@@ -6,15 +6,6 @@ import org.junit.Test
 
 class MantleModelsTest {
 
-    private fun log(id: Long, fen: String? = "rnbakabnr/9/1c5c1c1c1c1/9/9/9/9/1C5C1C1C1C1/9/RNBAKABNR w") =
-        ChessLogRow(
-            id = id, ts = id * 100, mode = "manual", gameSource = "tiantian",
-            engineKind = "pikafish", fen = fen, bestMove = "h2e2", notation = "炮二平五",
-            scoreCp = 12, mateIn = null, depth = 10, nodes = 1000L, elapsedMs = 600L,
-            sideToMove = 0, perspective = 0, flipped = false, pieceCount = 32,
-            issuesCount = 0, issuesText = null, confidence = 0.98f, uploaded = false,
-        )
-
     @Test
     fun deviceMapContainsCounts() {
         val d = DeviceInfo(
@@ -23,7 +14,7 @@ class MantleModelsTest {
         )
         val s = LocalStats(
             analyzeCount = 5, manualCount = 4, autoCount = 1, opponentCount = 0,
-            sessionCount = 2, totalActiveMs = 60_000L, pendingLogs = 3, lastLogTs = 9L,
+            sessionCount = 2, totalActiveMs = 60_000L, lastLogTs = 9L,
         )
         val m = MantleModels.deviceMap(d, s, 123L)
         assertEquals("id1", m["deviceId"])
@@ -35,33 +26,10 @@ class MantleModelsTest {
     }
 
     @Test
-    fun logsPatchMapWrapsRecent() {
-        val p = MantleModels.logsPatchMap(listOf(log(1), log(2)), 99L)
-        assertEquals(99L, p["updatedAt"])
-        @Suppress("UNCHECKED_CAST")
-        val recent = p["recent"] as List<Map<String, Any?>>
-        assertEquals(2, recent.size)
-        assertEquals("manual", recent[0]["mode"])
-        assertEquals("h2e2", recent[0]["move"])
-        assertEquals("炮二平五", recent[0]["notation"])
-    }
-
-    @Test
     fun incrementMapShape() {
         val m = MantleModels.incrementMap("installs", 1L)
         assertEquals("installs", m["key"])
         assertEquals(1L, m["by"])
-    }
-
-    @Test
-    fun fitRowsDropsOldestUnderBudget() {
-        val bigFen = "x".repeat(2000)
-        val rows = (1..40).map { log(it.toLong(), fen = bigFen) }
-        val fit = MantleModels.fitRows(rows, maxBytes = 10_000)
-        assertTrue(fit.size < rows.size)
-        assertTrue(fit.all { it.id > rows.first().id })
-        val total = fit.sumOf { MantleModels.estimateRowBytes(it) } + 64
-        assertTrue(total <= 10_000)
     }
 
     @Test

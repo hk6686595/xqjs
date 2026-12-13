@@ -2476,29 +2476,12 @@ class OverlayService : Service() {
         val notation = move?.let { Notation.notate(recognition.board, it) }
         val engineError = outcome.error?.takeIf { it.isNotBlank() }
         runCatching {
+            // 只记使用计数（模式/引擎/耗时），不采集 FEN/着法/评分等棋谱明细。
             com.xq.assist.stats.StatsRepository.recordAnalysis(
                 this@OverlayService,
-                com.xq.assist.stats.AnalysisRecord(
-                    ts = System.currentTimeMillis(),
-                    mode = if (opponentHint) "opponent" else "auto",
-                    gameSource = settings.gameSource.key,
-                    engineKind = settings.engineKind.key,
-                    fen = Fen.serialize(recognition.board, sideToMove),
-                    bestMove = move?.let { com.xq.assist.core.Iccs.toIccs(it) },
-                    notation = notation,
-                    scoreCp = outcome.scoreCp,
-                    mateIn = outcome.mateIn,
-                    depth = outcome.depth,
-                    nodes = outcome.nodes,
-                    elapsedMs = outcome.elapsedMs.toLong(),
-                    sideToMove = sideToMove,
-                    perspective = perspective,
-                    flipped = recognition.flipped,
-                    pieceCount = recognition.occupied().size,
-                    issuesCount = recognition.issues.size,
-                    issuesText = recognition.issues.takeIf { it.isNotEmpty() }?.joinToString(";"),
-                    confidence = recognition.alignmentMean(),
-                ),
+                if (opponentHint) "opponent" else "auto",
+                settings.gameSource.key, settings.engineKind.key,
+                sideToMove, outcome.elapsedMs.toLong(),
             )
         }
         val notice = when {
@@ -3271,29 +3254,11 @@ class OverlayService : Service() {
                 }
 
                 runCatching {
+                    // 只记使用计数（模式/引擎/耗时），不采集 FEN/着法/评分等棋谱明细。
                     com.xq.assist.stats.StatsRepository.recordAnalysis(
-                        this@OverlayService,
-                        com.xq.assist.stats.AnalysisRecord(
-                            ts = System.currentTimeMillis(),
-                            mode = "manual",
-                            gameSource = settings.gameSource.key,
-                            engineKind = settings.engineKind.key,
-                            fen = Fen.serialize(result.board, sideGuess.side),
-                            bestMove = move?.let { com.xq.assist.core.Iccs.toIccs(it) },
-                            notation = notation,
-                            scoreCp = engineResult.scoreCp,
-                            mateIn = engineResult.mateIn,
-                            depth = engineResult.depth,
-                            nodes = engineResult.nodes,
-                            elapsedMs = engineResult.elapsedMs.toLong(),
-                            sideToMove = sideGuess.side,
-                            perspective = perspective,
-                            flipped = result.flipped,
-                            pieceCount = result.occupied().size,
-                            issuesCount = result.issues.size,
-                            issuesText = result.issues.takeIf { it.isNotEmpty() }?.joinToString(";"),
-                            confidence = result.alignmentMean(),
-                        ),
+                        this@OverlayService, "manual",
+                        settings.gameSource.key, settings.engineKind.key,
+                        sideGuess.side, engineResult.elapsedMs.toLong(),
                     )
                 }
 

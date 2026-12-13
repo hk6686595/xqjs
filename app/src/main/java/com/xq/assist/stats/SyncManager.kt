@@ -103,30 +103,10 @@ object SyncManager {
                 return
             }
 
-            // 2) 未上传的象棋日志摘要（有界 recent 数组覆盖 logs/<id>）。
-            if (StatsStore.isUploadLogs(app)) {
-                val pending = db.pendingLogs(50)
-                if (pending.isNotEmpty()) {
-                    val fit = MantleModels.fitRows(pending)
-                    if (fit.isNotEmpty()) {
-                        val res = MantleDbClient.writeEntry(
-                            ns,
-                            "logs/$idSeg",
-                            MantleModels.logsPatchMap(fit, now),
-                            key,
-                        )
-                        when (res) {
-                            is MantleResult.Ok -> db.markLogsUploaded(fit.map { it.id })
-                            is MantleResult.Failure -> {
-                                handleFailure(app, res, "日志")
-                                return
-                            }
-                        }
-                    }
-                }
-            }
+            // 象棋棋谱明细（FEN/着法/评分/局面）已按隐私精简移除：云端只保留
+            // 设备档案与装机计数，不再上报 logs/<id>，也不在本机采集棋谱日志。
 
-            // 3) 装机计数：仅首次成功同步上报（increment 不去重，已知局限）。
+            // 2) 装机计数：仅首次成功同步上报（increment 不去重，已知局限）。
             if (!StatsStore.installReported(app)) {
                 val inc = MantleDbClient.increment(
                     ns,

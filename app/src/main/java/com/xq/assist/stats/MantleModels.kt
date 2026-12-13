@@ -50,59 +50,8 @@ object MantleModels {
         "lastLogTs" to s.lastLogTs,
     )
 
-    /** 云端日志摘要：不含 issues 全文与逐格明细，控制单条体积。 */
-    fun logSummary(r: ChessLogRow): Map<String, Any?> = linkedMapOf(
-        "ts" to r.ts,
-        "mode" to r.mode,
-        "game" to r.gameSource,
-        "engine" to r.engineKind,
-        "fen" to r.fen,
-        "move" to r.bestMove,
-        "notation" to r.notation,
-        "score" to r.scoreCp,
-        "mate" to r.mateIn,
-        "depth" to r.depth,
-        "nodes" to r.nodes,
-        "ms" to r.elapsedMs,
-        "side" to r.sideToMove,
-        "pov" to r.perspective,
-        "flip" to r.flipped,
-        "pieces" to r.pieceCount,
-        "issues" to r.issuesCount,
-        "conf" to r.confidence,
-    )
-
-    /** logs/<deviceId> entry 的整体内容；recent 为最近一批（覆盖式 merge）。 */
-    fun logsPatchMap(rows: List<ChessLogRow>, now: Long): Map<String, Any?> =
-        linkedMapOf(
-            "updatedAt" to now,
-            "recent" to rows.map { logSummary(it) },
-        )
-
-    /** 粗略估算一条摘要序列化后的 UTF-8 字节（含字段名/结构开销）。 */
-    fun estimateRowBytes(r: ChessLogRow): Int {
-        var n = 140
-        listOfNotNull(
-            r.fen, r.bestMove, r.notation, r.gameSource, r.engineKind,
-            r.mode, r.issuesText,
-        ).forEach { n += it.toByteArray(Charsets.UTF_8).size + 10 }
-        return n
-    }
-
-    /**
-     * 从最旧开始丢弃，直到整批估算不超过 [maxBytes]；返回保留的较新行。
-     * 输入按 id 升序（旧→新）。正常摘要远小于上限，不会触发丢弃。
-     */
-    fun fitRows(rows: List<ChessLogRow>, maxBytes: Int = MAX_ENTRY_BYTES): List<ChessLogRow> {
-        if (rows.isEmpty()) return emptyList()
-        var kept = rows.sortedBy { it.id }
-        while (kept.isNotEmpty()) {
-            val total = kept.sumOf { estimateRowBytes(it) } + 64
-            if (total <= maxBytes) break
-            kept = kept.drop(1)
-        }
-        return kept
-    }
+    // 棋谱明细（FEN/着法/评分/局面）的云端摘要与 logs/<id> 上报已按隐私精简移除：
+    // 云端仅保留 devices/<id> 设备档案与 stats 装机计数，不再有日志 entry。
 
     fun classify(httpCode: Int?, ioFailure: Boolean): SyncError = when {
         httpCode == 401 || httpCode == 403 -> SyncError.AUTH

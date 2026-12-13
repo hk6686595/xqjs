@@ -27,7 +27,6 @@ object StatsStore {
     private const val KEY_CLOUD_ENABLED = "cloud_enabled"
     private const val KEY_CONSENT = "consent_accepted"
     private const val KEY_CONSENT_TS = "consent_ts"
-    private const val KEY_UPLOAD_LOGS = "upload_logs"
     private const val KEY_NAMESPACE = "mantle_namespace"
     private const val KEY_KEY = "mantle_key"
     private const val KEY_LAST_OK = "last_sync_ok_ts"
@@ -61,8 +60,7 @@ object StatsStore {
             .apply()
     }
 
-    fun isUploadLogs(context: Context): Boolean =
-        sp(context).getBoolean(KEY_UPLOAD_LOGS, true)
+    // 棋谱日志上报开关已随明细采集一并移除（云端不再接收象棋日志）。
 
     // ---- MantleDB 配置（覆盖值优先于 BuildConfig） ----
 

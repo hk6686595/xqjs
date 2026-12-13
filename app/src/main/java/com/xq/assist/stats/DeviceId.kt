@@ -8,8 +8,8 @@ interface KeyValueStore {
     fun putString(key: String, value: String)
 }
 
-/** 设备标识来源；默认随机 UUID，测试可替换为固定值。 */
-interface DeviceIdSource {
+/** 设备标识来源；默认随机 UUID，测试可用 lambda 替换为固定值。 */
+fun interface DeviceIdSource {
     fun newId(): String
 }
 

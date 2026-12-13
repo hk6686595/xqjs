@@ -42,22 +42,30 @@ object StatsRepository {
         }
     }
 
-    fun recordAnalysis(context: Context, rec: AnalysisRecord) {
+    /**
+     * 记录一次分析的使用计数。只写轻量事件（模式/游戏/引擎/耗时），
+     * 不保存 FEN、着法、评分、局面等棋谱明细——象棋日志采集已按隐私精简移除。
+     */
+    fun recordAnalysis(
+        context: Context,
+        mode: String,
+        gameSource: String,
+        engineKind: String,
+        side: Int,
+        elapsedMs: Long,
+        ts: Long = System.currentTimeMillis(),
+    ) {
         val app = context.applicationContext
         io.execute {
             runCatching {
+                val type = when (mode) {
+                    "opponent" -> "opponent_analysis"
+                    "auto" -> "auto_analysis"
+                    else -> "manual_analysis"
+                }
                 val db = StatsDbHelper(app)
                 try {
-                    db.insertChessLog(rec)
-                    val type = when (rec.mode) {
-                        "opponent" -> "opponent_analysis"
-                        "auto" -> "auto_analysis"
-                        else -> "manual_analysis"
-                    }
-                    db.insertEvent(
-                        type, rec.ts, rec.gameSource, rec.engineKind,
-                        rec.sideToMove, rec.mode, rec.elapsedMs, null,
-                    )
+                    db.insertEvent(type, ts, gameSource, engineKind, side, mode, elapsedMs, null)
                 } finally {
                     db.close()
                 }
