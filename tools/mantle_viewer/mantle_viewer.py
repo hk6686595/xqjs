@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-象棋军师 · MantleDB 云端数据 PC 查看器（只读）。
+象棋军师 · MantleDB 云端设备/活跃查看器（只读）。
 
 从 MantleDB 拉取安卓端上报的命名空间（默认 xq-assist）数据：
-  devices/<uuid>  设备档案与累计次数/时长
-  logs/<uuid>     最近象棋分析日志摘要（云端有界覆盖）
-  stats           装机计数等聚合计数
-在本地 SQLite（用户目录，累积保留云端会覆盖丢失的旧日志）建缓存，
-用 tkinter 表格浏览。只发 GET/list 请求，不做任何云端写入或删除。
+  devices/<uuid>  设备档案与使用计数（不含任何棋谱明细）
+  stats           装机计数
+
+棋谱日志（FEN/着法/评分/局面）已在 v0.12.1 按隐私精简移除：本查看器不再拉取或
+展示 logs/<id>，只做设备、新增、活跃与使用量看板。本地 SQLite 仅缓存设备/统计快照。
 
 零第三方依赖：urllib + sqlite3 + tkinter 均为 Python 标准库。
 运行：python mantle_viewer.py
@@ -35,10 +35,7 @@ CFG_PATH = APP_DIR / "config.json"
 # tools/mantle_viewer/mantle_viewer.py -> 上两级是安卓端根目录
 PROJECT_PROPS = Path(__file__).resolve().parents[2] / "local.properties"
 
-MODE_CN = {"manual": "手动", "auto": "自动", "opponent": "对方"}
-GAME_CN = {"tiantian": "天天象棋", "jj": "JJ象棋"}
-ENGINE_CN = {"pikafish": "皮卡鱼", "eleeye": "象眼"}
-SIDE_CN = {0: "红", 1: "黑", -1: "-"}
+DAY_MS = 86_400_000
 
 
 # ---------------------------------------------------------------- 配置与凭据
@@ -90,7 +87,7 @@ def _http_get(url: str, key: str, timeout: int = 30):
         url,
         headers={
             "Accept": "application/json",
-            "User-Agent": "xq-mantle-viewer/1.0",
+            "User-Agent": "xq-mantle-viewer/1.1",
             "X-Mantle-Key": key,
         },
     )
@@ -123,9 +120,8 @@ def _q(s: str) -> str:
 
 
 def list_entries(namespace: str, key: str):
-    """GET /v2/list/<ns> -> [{path, updated_at, public_read}]。需要 key 才能看私有 entry。"""
-    url = f"{BASE_URL}/v2/list/{_q(namespace)}"
-    data = _http_get(url, key)
+    """GET /v2/list/<ns> -> [{path, updated_at}]。带 key 才能看私有 entry。"""
+    data = _http_get(f"{BASE_URL}/v2/list/{_q(namespace)}", key)
     if isinstance(data, dict):
         entries = data.get("entries", [])
     elif isinstance(data, list):
@@ -135,18 +131,13 @@ def list_entries(namespace: str, key: str):
     out = []
     for e in entries:
         if isinstance(e, dict) and e.get("path"):
-            out.append({
-                "path": str(e["path"]),
-                "updated_at": e.get("updated_at"),
-                "public_read": e.get("public_read"),
-            })
+            out.append({"path": str(e["path"]), "updated_at": e.get("updated_at")})
     return out
 
 
 def get_entry(namespace: str, path: str, key: str):
     safe_path = urllib.parse.quote(path, safe="/")
-    url = f"{BASE_URL}/v2/{_q(namespace)}/{safe_path}"
-    return _http_get(url, key)
+    return _http_get(f"{BASE_URL}/v2/{_q(namespace)}/{safe_path}", key)
 
 
 # ---------------------------------------------------------------- 本地 SQLite 缓存
@@ -160,14 +151,6 @@ CREATE TABLE IF NOT EXISTS devices (
   analyzes INTEGER, manual INTEGER, auto INTEGER, opponent INTEGER,
   active_ms INTEGER, last_log_ts INTEGER, json TEXT, updated_at INTEGER
 );
-CREATE TABLE IF NOT EXISTS logs (
-  log_uid TEXT PRIMARY KEY,
-  device_id TEXT, ts INTEGER, mode TEXT, game TEXT, engine TEXT,
-  fen TEXT, move TEXT, notation TEXT, score INTEGER, mate INTEGER,
-  depth INTEGER, nodes INTEGER, ms INTEGER, side INTEGER, pov INTEGER,
-  flip INTEGER, pieces INTEGER, issues INTEGER, conf REAL, json TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_logs_dev_ts ON logs(device_id, ts);
 CREATE TABLE IF NOT EXISTS raw_entries (
   path TEXT PRIMARY KEY, kind TEXT, device_id TEXT,
   updated_at INTEGER, json TEXT, fetched_at INTEGER
@@ -208,13 +191,6 @@ def _as_int(v, default=0):
         return default
 
 
-def _as_float(v, default=0.0):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
 def upsert_device(conn, device_id, body, updated_at):
     if not isinstance(body, dict):
         return
@@ -244,48 +220,19 @@ def upsert_device(conn, device_id, body, updated_at):
     )
 
 
-def insert_logs(conn, device_id, recent):
-    if not isinstance(recent, list):
-        return 0
-    n = 0
-    for r in recent:
-        if not isinstance(r, dict):
-            continue
-        ts = _as_int(r.get("ts"))
-        move = r.get("move") or ""
-        notation = r.get("notation") or ""
-        uid = f"{device_id}|{ts}|{move or notation}"
-        cur = conn.execute(
-            """INSERT OR IGNORE INTO logs(log_uid, device_id, ts, mode, game, engine, fen, move,
-                   notation, score, mate, depth, nodes, ms, side, pov, flip, pieces, issues,
-                   conf, json)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                uid, device_id, ts, r.get("mode"), r.get("game"), r.get("engine"),
-                r.get("fen"), r.get("move"), r.get("notation"),
-                r.get("score"), r.get("mate"), _as_int(r.get("depth")),
-                _as_int(r.get("nodes")), _as_int(r.get("ms")),
-                _as_int(r.get("side"), -1), _as_int(r.get("pov"), -1),
-                1 if r.get("flip") else 0, _as_int(r.get("pieces")),
-                _as_int(r.get("issues")), _as_float(r.get("conf")),
-                json.dumps(r, ensure_ascii=False),
-            ),
-        )
-        n += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-    return n
-
-
 def sync_namespace(namespace, key, progress=None):
-    """list + 逐个 GET，写本地库。返回汇总 dict。progress(done,total,path) 可选回调。"""
+    """list + 逐个 GET 设备/统计 entry，写本地库。棋谱 logs/ 一律跳过（已停止上报）。"""
     entries = list_entries(namespace, key)
     total = len(entries)
-    n_dev = n_log = n_logrow = n_fail = 0
+    n_dev = n_fail = 0
     installs = None
     fetched_at = int(time.time() * 1000)
 
     with db_connect() as conn:
         for i, e in enumerate(entries, 1):
             path = e["path"]
+            if path.startswith("logs/"):
+                continue  # 棋谱日志已按隐私精简移除，不拉取
             updated = e.get("updated_at")
             if progress:
                 progress(i, total, path)
@@ -297,63 +244,39 @@ def sync_namespace(namespace, key, progress=None):
                     """INSERT INTO raw_entries(path,kind,device_id,updated_at,json,fetched_at)
                        VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
                          updated_at=excluded.updated_at, fetched_at=excluded.fetched_at""",
-                    (path, "error", None, updated, json.dumps({"error": str(ex)}, ensure_ascii=False), fetched_at),
+                    (path, "error", None, updated,
+                     json.dumps({"error": str(ex)}, ensure_ascii=False), fetched_at),
                 )
                 continue
 
+            kind = "stats" if (path == "stats" or path.startswith("stats/")) else \
+                "device" if path.startswith("devices/") else "other"
+            device_id = path.split("/", 1)[1] if "/" in path else None
             conn.execute(
                 """INSERT INTO raw_entries(path,kind,device_id,updated_at,json,fetched_at)
                    VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET
                      kind=excluded.kind, device_id=excluded.device_id,
                      updated_at=excluded.updated_at, json=excluded.json, fetched_at=excluded.fetched_at""",
-                (path, _kind(path), _device_of(path), updated,
+                (path, kind, device_id, updated,
                  json.dumps(body, ensure_ascii=False), fetched_at),
             )
 
-            if path == "stats" or path.startswith("stats/"):
+            if kind == "stats":
                 if isinstance(body, dict) and "installs" in body:
                     installs = body.get("installs")
-            elif path.startswith("devices/"):
-                did = path.split("/", 1)[1]
-                upsert_device(conn, did, body, updated or fetched_at)
+            elif kind == "device":
+                upsert_device(conn, device_id, body, updated or fetched_at)
                 n_dev += 1
-            elif path.startswith("logs/"):
-                did = path.split("/", 1)[1]
-                recent = body.get("recent", []) if isinstance(body, dict) else body
-                n_logrow += insert_logs(conn, did, recent)
-                n_log += 1
 
         _meta_set(conn, "last_sync", fetched_at)
         _meta_set(conn, "namespace", namespace)
         if installs is not None:
             _meta_set(conn, "installs", installs)
         conn.commit()
+        dev_total = conn.execute("SELECT COUNT(*) c FROM devices").fetchone()["c"]
 
-        dev_count = conn.execute("SELECT COUNT(*) c FROM devices").fetchone()["c"]
-        log_count = conn.execute("SELECT COUNT(*) c FROM logs").fetchone()["c"]
-
-    return {
-        "entries": total, "devices": n_dev, "log_entries": n_log,
-        "new_log_rows": n_logrow, "failed": n_fail, "installs": installs,
-        "dev_total": dev_count, "log_total": log_count, "fetched_at": fetched_at,
-    }
-
-
-def _kind(path):
-    if path == "stats" or path.startswith("stats/"):
-        return "stats"
-    if path.startswith("devices/"):
-        return "device"
-    if path.startswith("logs/"):
-        return "logs"
-    return "other"
-
-
-def _device_of(path):
-    for prefix in ("devices/", "logs/"):
-        if path.startswith(prefix):
-            return path.split("/", 1)[1]
-    return None
+    return {"entries": total, "devices": n_dev, "failed": n_fail,
+            "installs": installs, "dev_total": dev_total, "fetched_at": fetched_at}
 
 
 # ---------------------------------------------------------------- 展示辅助
@@ -365,7 +288,7 @@ def fmt_ts(ms):
         return "-"
     if ms <= 0:
         return "-"
-    return time.strftime("%m-%d %H:%M", time.localtime(ms / 1000))
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
 
 
 def fmt_dur(ms):
@@ -381,51 +304,15 @@ def fmt_dur(ms):
     return f"{mins // 60}h{mins % 60:02d}m"
 
 
-def mode_cn(m):
-    return MODE_CN.get(m, m or "-")
-
-
-def game_cn(g):
-    return GAME_CN.get(g, g or "-")
-
-
-def engine_cn(e):
-    return ENGINE_CN.get(e, e or "-")
-
-
-def side_cn(s):
-    try:
-        return SIDE_CN.get(int(s), "-")
-    except (TypeError, ValueError):
-        return "-"
-
-
-def score_text(row):
-    mate = row["mate"]
-    if mate is not None:
-        try:
-            return f"杀{int(mate)}"
-        except (TypeError, ValueError):
-            pass
-    score = row["score"]
-    if score is not None:
-        try:
-            return f"{int(score) / 100:+.2f}"
-        except (TypeError, ValueError):
-            return str(score)
-    return ""
-
-
 # ---------------------------------------------------------------- GUI
 
 class Viewer(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("象棋军师 · 云端数据查看器（MantleDB 只读）")
-        self.geometry("1180x760")
-        self.minsize(960, 600)
+        self.title("象棋军师 · 设备与活跃看板（MantleDB 只读）")
+        self.geometry("1060x720")
+        self.minsize(860, 560)
         self.q = queue.Queue()
-        self.log_iid = {}
         self.device_iid = {}
 
         init_db()
@@ -434,14 +321,13 @@ class Viewer(tk.Tk):
         self._build_top(cfg)
         self._build_summary()
         self._build_body()
-        self._refresh_summary()
         self.reload_devices()
+        self._refresh_summary()
 
         self.after(150, self._poll_queue)
         if cfg.get("namespace") and cfg.get("key"):
             self.after(400, self.start_sync)
 
-    # ---- 布局 ----
     def _build_top(self, cfg):
         bar = ttk.Frame(self, padding=(10, 8))
         bar.pack(fill="x")
@@ -459,8 +345,8 @@ class Viewer(tk.Tk):
 
     def _build_summary(self):
         self.summary = ttk.Label(
-            self, text="设备 - · 日志 - · 装机 - · 上次同步 -",
-            padding=(10, 4), font=("Microsoft YaHei UI", 10, "bold"),
+            self, text="加载中…", padding=(10, 4),
+            font=("Microsoft YaHei UI", 10, "bold"),
         )
         self.summary.pack(fill="x")
 
@@ -471,13 +357,13 @@ class Viewer(tk.Tk):
         top = ttk.PanedWindow(paned, orient="horizontal")
         paned.add(top, weight=3)
 
-        # 左：设备
         left = ttk.LabelFrame(top, text="设备（装机实例）", padding=4)
         top.add(left, weight=1)
-        cols = ("model", "app", "analyzes", "active", "last", "id")
-        self.dev_tree = ttk.Treeview(left, columns=cols, show="headings", height=10)
-        heads = [("model", "机型", 150), ("app", "版本", 70), ("analyzes", "分析", 60),
-                 ("active", "时长", 80), ("last", "最近", 90), ("id", "设备ID", 110)]
+        cols = ("model", "os", "app", "analyzes", "active", "launches", "last", "first", "id")
+        self.dev_tree = ttk.Treeview(left, columns=cols, show="headings", height=14)
+        heads = [("model", "机型", 150), ("os", "系统", 70), ("app", "版本", 90),
+                 ("analyzes", "分析", 55), ("active", "时长", 75), ("launches", "启动", 50),
+                 ("last", "最近活跃", 120), ("first", "首次", 120), ("id", "设备ID", 90)]
         for c, t, w in heads:
             self.dev_tree.heading(c, text=t)
             self.dev_tree.column(c, width=w, anchor="w")
@@ -487,27 +373,9 @@ class Viewer(tk.Tk):
         self.dev_tree.configure(yscrollcommand=sb.set)
         self.dev_tree.bind("<<TreeviewSelect>>", self.on_device_select)
 
-        # 右：日志
-        right = ttk.LabelFrame(top, text="该设备的分析日志（本地累积）", padding=4)
-        top.add(right, weight=3)
-        lcols = ("ts", "mode", "game", "engine", "move", "score", "depth", "ms", "pieces")
-        self.log_tree = ttk.Treeview(right, columns=lcols, show="headings", height=12)
-        lheads = [("ts", "时间", 88), ("mode", "模式", 56), ("game", "游戏", 70),
-                  ("engine", "引擎", 60), ("move", "着法", 150), ("score", "评分", 70),
-                  ("depth", "深度", 50), ("ms", "耗时", 60), ("pieces", "子", 40)]
-        for c, t, w in lheads:
-            self.log_tree.heading(c, text=t)
-            self.log_tree.column(c, width=w, anchor="w")
-        self.log_tree.pack(side="left", fill="both", expand=True)
-        lsb = ttk.Scrollbar(right, orient="vertical", command=self.log_tree.yview)
-        lsb.pack(side="right", fill="y")
-        self.log_tree.configure(yscrollcommand=lsb.set)
-        self.log_tree.bind("<<TreeviewSelect>>", self.on_log_select)
-
-        # 下：详情
-        bottom = ttk.LabelFrame(paned, text="日志详情（FEN / 原始 JSON）", padding=4)
+        bottom = ttk.LabelFrame(paned, text="设备详情（使用计数，无棋谱明细）", padding=4)
         paned.add(bottom, weight=2)
-        self.detail = tk.Text(bottom, height=10, wrap="word", font=("Consolas", 9))
+        self.detail = tk.Text(bottom, height=9, wrap="word", font=("Consolas", 9))
         self.detail.pack(side="left", fill="both", expand=True)
         dsb = ttk.Scrollbar(bottom, orient="vertical", command=self.detail.yview)
         dsb.pack(side="right", fill="y")
@@ -529,16 +397,15 @@ class Viewer(tk.Tk):
             messagebox.showwarning("同步", "请先填写命名空间和密钥（或保存配置）")
             return
         self.sync_btn.configure(state="disabled")
-        self._set_status("同步中… 正在从 MantleDB 拉取")
+        self._set_status("同步中… 正在从 MantleDB 拉取设备数据")
         threading.Thread(target=self._worker, args=(ns, key), daemon=True).start()
 
     def _worker(self, ns, key):
         def prog(done, total, path):
             self.q.put(("progress", (done, total, path)))
         try:
-            summary = sync_namespace(ns, key, prog)
-            self.q.put(("done", summary))
-        except Exception as e:  # noqa: BLE001 - 回传 UI 显示
+            self.q.put(("done", sync_namespace(ns, key, prog)))
+        except Exception as e:  # noqa: BLE001 - 回传 UI
             self.q.put(("error", str(e)))
 
     def _poll_queue(self):
@@ -551,8 +418,7 @@ class Viewer(tk.Tk):
                 elif kind == "done":
                     self.sync_btn.configure(state="normal")
                     self._set_status(
-                        f"同步完成：{payload['devices']} 设备 / {payload['log_entries']} 日志库，"
-                        f"新增 {payload['new_log_rows']} 条，失败 {payload['failed']}")
+                        f"同步完成：{payload['devices']} 台设备，失败 {payload['failed']} 项")
                     self._after_data_changed()
                 elif kind == "error":
                     self.sync_btn.configure(state="normal")
@@ -565,11 +431,9 @@ class Viewer(tk.Tk):
     def _after_data_changed(self):
         self._refresh_summary()
         self.reload_devices()
-        self.log_tree.delete(*self.log_tree.get_children())
-        self.log_iid.clear()
         self._set_detail("")
 
-    # ---- 数据展示 ----
+    # ---- 展示 ----
     def _set_status(self, text):
         self.status.configure(text=text)
 
@@ -580,14 +444,23 @@ class Viewer(tk.Tk):
         self.detail.configure(state="disabled")
 
     def _refresh_summary(self):
+        now = int(time.time() * 1000)
         with db_connect() as conn:
-            dev = conn.execute("SELECT COUNT(*) c FROM devices").fetchone()["c"]
-            logs = conn.execute("SELECT COUNT(*) c FROM logs").fetchone()["c"]
+            total = conn.execute("SELECT COUNT(*) c FROM devices").fetchone()["c"]
             installs = _meta_get(conn, "installs", "-")
             last = _meta_get(conn, "last_sync")
             ns = _meta_get(conn, "namespace", self.ns_var.get())
+            a24 = conn.execute("SELECT COUNT(*) c FROM devices WHERE COALESCE(last_seen,0)>=?",
+                               (now - DAY_MS,)).fetchone()["c"]
+            a7 = conn.execute("SELECT COUNT(*) c FROM devices WHERE COALESCE(last_seen,0)>=?",
+                              (now - 7 * DAY_MS,)).fetchone()["c"]
+            a30 = conn.execute("SELECT COUNT(*) c FROM devices WHERE COALESCE(last_seen,0)>=?",
+                              (now - 30 * DAY_MS,)).fetchone()["c"]
+            new7 = conn.execute("SELECT COUNT(*) c FROM devices WHERE COALESCE(first_seen,0)>=?",
+                                (now - 7 * DAY_MS,)).fetchone()["c"]
         self.summary.configure(
-            text=f"命名空间 {ns}    设备 {dev} · 日志 {logs} · 装机计数 {installs}    "
+            text=f"命名空间 {ns}    累计设备 {total}（装机计数 {installs}）    "
+                 f"活跃 24h {a24} / 7d {a7} / 30d {a30}    近 7 天新增 {new7}    "
                  f"上次同步 {fmt_ts(last)}")
 
     def reload_devices(self):
@@ -598,70 +471,60 @@ class Viewer(tk.Tk):
                 "SELECT * FROM devices ORDER BY COALESCE(last_seen,0) DESC").fetchall()
         for r in rows:
             did = r["device_id"]
-            iid = self.dev_tree.insert(
-                "", "end", iid=did,
+            iid = did
+            self.device_iid[iid] = did
+            self.dev_tree.insert(
+                "", "end", iid=iid,
                 values=(
                     f"{r['manufacturer'] or ''} {r['model'] or ''}".strip() or "-",
+                    r["android_release"] or "-",
                     r["app_version"] or "-",
                     r["analyzes"] if r["analyzes"] is not None else "-",
                     fmt_dur(r["active_ms"]),
+                    r["launches"] if r["launches"] is not None else "-",
                     fmt_ts(r["last_seen"]),
+                    fmt_ts(r["first_seen"]),
                     (did[:8] + "…") if did else "-",
                 ))
-            self.device_iid[iid] = did
 
     def on_device_select(self, _evt=None):
         sel = self.dev_tree.selection()
         if not sel:
             return
         did = sel[0]
-        self.log_tree.delete(*self.log_tree.get_children())
-        self.log_iid.clear()
         with db_connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM logs WHERE device_id=? ORDER BY COALESCE(ts,0) DESC LIMIT 500",
-                (did,)).fetchall()
-        for idx, r in enumerate(rows):
-            iid = f"L{idx}"
-            self.log_iid[iid] = r
-            self.log_tree.insert(
-                "", "end", iid=iid,
-                values=(
-                    fmt_ts(r["ts"]), mode_cn(r["mode"]), game_cn(r["game"]),
-                    engine_cn(r["engine"]), r["notation"] or r["move"] or "-",
-                    score_text(r), r["depth"] if r["depth"] is not None else "-",
-                    f"{r['ms']}ms" if r["ms"] else "-",
-                    r["pieces"] if r["pieces"] is not None else "-",
-                ))
-
-    def on_log_select(self, _evt=None):
-        sel = self.log_tree.selection()
-        if not sel:
-            return
-        r = self.log_iid.get(sel[0])
+            r = conn.execute("SELECT * FROM devices WHERE device_id=?", (did,)).fetchone()
         if r is None:
+            self._set_detail("")
             return
-        parts = [
-            f"时间: {fmt_ts(r['ts'])}    模式: {mode_cn(r['mode'])}    "
-            f"游戏: {game_cn(r['game'])}    引擎: {engine_cn(r['engine'])}",
-            f"着法: {r['notation'] or '-'}  ({r['move'] or '-'})    "
-            f"评分: {score_text(r)}    深度: {r['depth']}    节点: {r['nodes']}    "
-            f"耗时: {r['ms']}ms",
-            f"轮走: {side_cn(r['side'])}    视角: {side_cn(r['pov'])}    "
-            f"翻转: {'是' if r['flip'] else '否'}    棋子: {r['pieces']}    "
-            f"置信: {r['conf'] if r['conf'] is not None else '-'}",
-            "", "FEN:", r["fen"] or "-", "", "原始 JSON:",
+        now = int(time.time() * 1000)
+        ls = r["last_seen"] or 0
+        active = ("24h 内活跃" if ls >= now - DAY_MS else
+                  "7 天内活跃" if ls >= now - 7 * DAY_MS else
+                  "30 天内活跃" if ls >= now - 30 * DAY_MS else "超过 30 天未活跃")
+        lines = [
+            f"设备 ID: {did}",
+            f"机型: {r['manufacturer'] or ''} {r['model'] or ''}    "
+            f"系统: Android {r['android_release'] or '-'} (SDK {r['sdk_int']})    "
+            f"ABI: {r['abi'] or '-'}    屏幕: {r['screen'] or '-'}",
+            f"App 版本: {r['app_version'] or '-'}",
+            f"首次出现: {fmt_ts(r['first_seen'])}    最近活跃: {fmt_ts(ls)}    状态: {active}",
+            f"启动/会话: {r['launches'] or 0}    使用时长: {fmt_dur(r['active_ms'])}    "
+            f"分析次数: {r['analyzes'] or 0}（手动 {r['manual'] or 0} / 自动 {r['auto'] or 0} / "
+            f"对方 {r['opponent'] or 0}）",
+            "",
+            "说明: 棋谱明细（FEN/着法/评分/局面）已停止采集与上报；本看板仅含设备、活跃与使用计数。",
         ]
         try:
-            parts.append(json.dumps(json.loads(r["json"]), ensure_ascii=False, indent=2))
+            lines += ["", "原始档案 JSON:", json.dumps(json.loads(r["json"]), ensure_ascii=False, indent=2)]
         except (TypeError, ValueError):
-            parts.append(r["json"] or "-")
-        self._set_detail("\n".join(parts))
+            if r["json"]:
+                lines += ["", r["json"]]
+        self._set_detail("\n".join(lines))
 
 
 def main():
-    app = Viewer()
-    app.mainloop()
+    Viewer().mainloop()
 
 
 if __name__ == "__main__":
