@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
@@ -8,7 +10,8 @@ android {
 
     // MantleDB 云端统计的命名空间/密钥从 local.properties（不入库）或环境变量注入；
     // 未配置时为空串，App 仅做本机记录，设置页提示「未配置密钥」。
-    val localProps = java.util.Properties().apply {
+    // 注意：不能写 java.util.Properties()，Gradle Kotlin DSL 的 java 扩展访问器会遮蔽包前缀。
+    val localProps = Properties().apply {
         val f = rootProject.file("local.properties")
         if (f.exists()) f.inputStream().use { load(it) }
     }

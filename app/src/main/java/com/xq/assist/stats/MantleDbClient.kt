@@ -17,7 +17,7 @@ sealed class MantleResult {
 /**
  * MantleDB 纯 HTTP 客户端（无官方 SDK）。
  *
- * 写入口统一用 POST 全量覆盖（`POST /v2/:ns/*path`）而不是 PATCH：
+ * 写入口统一用 POST 全量覆盖（`POST /v2/:ns/<path>`）而不是 PATCH：
  * 设备档案与日志 recent 数组每次都构造完整对象，覆盖语义等价，且避开
  * 部分 HttpURLConnection 实现对 PATCH 方法的限制。计数用 increment 端点。
  * claim 后的命名空间写操作带 `X-Mantle-Key`。
