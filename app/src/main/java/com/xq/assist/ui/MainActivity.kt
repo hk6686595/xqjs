@@ -318,6 +318,11 @@ class MainActivity : Activity() {
             onClick = {
                 startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
             }))
+        footer.addView(Design.row(this, "使用说明",
+            subtitle = "校准 · 悬浮控件 · 识别模式 · 常见问题",
+            onClick = {
+                startActivity(Intent(this@MainActivity, HelpActivity::class.java))
+            }))
         footer.addView(Design.subtitle(this, "v$appVersionName · 画面仅在本机识别，不上传").apply {
             setPadding(Design.dp(this@MainActivity, 2f), Design.dp(this@MainActivity, 10f), 0, 0)
             setTextColor(Palette.INK_FAINT)
