@@ -1665,13 +1665,15 @@ class OverlayService : Service() {
         // 不能整窗 INVISIBLE/VISIBLE：实时识别约 1s 一轮，整窗切换会持续闪烁。
         // 抓帧只临时隐藏棋盘箭头/标注图层（HintView 重绘，不动窗口可见性），
         // 信息卡/圆片保留；抓完立即恢复。隐藏/恢复都是一次 invalidate，不闪窗。
-        hintView?.setBoardOverlayVisible(false)
+        // setBoardOverlayVisible 内部会 invalidate，必须在主线程调用，
+        // 否则识别线程触发 CalledFromWrongThreadException、循环每轮崩。
+        setBoardOverlayOnMain(false)
         // 等一帧重绘把箭头/标注从 Surface 移除（仅 View invalidate，窗口不隐藏，不闪）。
         try { Thread.sleep(90) } catch (_: InterruptedException) {}
         val frame = try {
             captureStableFrame(capture, candidates.first())
         } finally {
-            hintView?.setBoardOverlayVisible(true)
+            setBoardOverlayOnMain(true)
         } ?: run {
             setRecognitionInfo(listOf("等待画面稳定…"))
             return 300L
@@ -2083,6 +2085,17 @@ class OverlayService : Service() {
             hintView?.clearBoardOverlay()
             hintView?.clearCard()
         }
+    }
+
+    /** 在主线程切换棋盘箭头/标注图层并同步等一帧，供后台识别线程抓干净帧。 */
+    private fun setBoardOverlayOnMain(visible: Boolean) {
+        val hv = hintView ?: return
+        val latch = java.util.concurrent.CountDownLatch(1)
+        main.post {
+            runCatching { hv.setBoardOverlayVisible(visible) }
+            hv.postDelayed({ latch.countDown() }, if (visible) 20L else 110L)
+        }
+        runCatching { latch.await(400, java.util.concurrent.TimeUnit.MILLISECONDS) }
     }
 
     /** 两帧亮度差达到稳定阈值才算可以识别；等不到就下一轮重试。 */
