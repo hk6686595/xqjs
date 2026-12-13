@@ -1661,28 +1661,30 @@ class OverlayService : Service() {
             return 1500L
         }
 
-        // 已去掉 FLAG_SECURE（否则系统录屏/投屏把助手区域涂黑）。抓帧前把
-        // 整个提示悬浮层临时设为 INVISIBLE，等一帧合成后再抓，录屏帧干净、
-        // 识别不被箭头/信息卡污染；抓完无论成败都恢复 VISIBLE。
-        setHintOverlayVisible(false)
-        try {
-            val frame = captureStableFrame(capture, candidates.first()) ?: run {
-                setRecognitionInfo(listOf("等待画面稳定…"))
-                return 300L
-            }
-            val started = System.nanoTime()
-            val recognized = recognizeBoardLoop(frame, det, candidates)
-            return recognizeFrameAndAdvance(
-                frame, recognized, det, candidates, capture, started,
-            )
+        // 已去掉 FLAG_SECURE（否则系统录屏/投屏把助手区域涂黑）。
+        // 不能整窗 INVISIBLE/VISIBLE：实时识别约 1s 一轮，整窗切换会持续闪烁。
+        // 抓帧只临时隐藏棋盘箭头/标注图层（HintView 重绘，不动窗口可见性），
+        // 信息卡/圆片保留；抓完立即恢复。隐藏/恢复都是一次 invalidate，不闪窗。
+        hintView?.setBoardOverlayVisible(false)
+        // 等一帧重绘把箭头/标注从 Surface 移除（仅 View invalidate，窗口不隐藏，不闪）。
+        try { Thread.sleep(90) } catch (_: InterruptedException) {}
+        val frame = try {
+            captureStableFrame(capture, candidates.first())
         } finally {
-            setHintOverlayVisible(true)
+            hintView?.setBoardOverlayVisible(true)
+        } ?: run {
+            setRecognitionInfo(listOf("等待画面稳定…"))
+            return 300L
         }
+        val started = System.nanoTime()
+        val recognized = recognizeBoardLoop(frame, det, candidates)
+        return recognizeFrameAndAdvance(
+            frame, recognized, det, candidates, capture, started,
+        )
     }
 
     /**
-     * 抓帧后的识别与轮次推进。frame 的 recycle、marker/probe 扫描都在这里，
-     * 由 [recognitionStep] 在提示层临时隐藏期间调用。
+     * 抓帧后的识别与轮次推进。frame 的 recycle、marker/probe 扫描都在这里。
      */
     private fun recognizeFrameAndAdvance(
         frame: Bitmap,
@@ -2081,25 +2083,6 @@ class OverlayService : Service() {
             hintView?.clearBoardOverlay()
             hintView?.clearCard()
         }
-    }
-
-    /**
-     * 整窗切换提示层可见性并等一帧合成。抓屏在识别线程，View 操作必须回主线程；
-     * 隐藏后等 ~120ms 让 SurfaceFlinger 出一帧不含悬浮层的画面，再抓才干净。
-     */
-    private fun setHintOverlayVisible(visible: Boolean) {
-        val hv = hintView ?: return
-        val dp = panelDragView
-        val latch = java.util.concurrent.CountDownLatch(1)
-        main.post {
-            runCatching {
-                hv.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-                dp?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-                hv.invalidate()
-            }
-            hv.postDelayed({ latch.countDown() }, if (visible) 30L else 130L)
-        }
-        runCatching { latch.await(400, java.util.concurrent.TimeUnit.MILLISECONDS) }
     }
 
     /** 两帧亮度差达到稳定阈值才算可以识别；等不到就下一轮重试。 */
