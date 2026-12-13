@@ -76,6 +76,17 @@ class HintView(context: Context) : View(context) {
     var onTranslate: ((Float, Float) -> Unit)? = null
     var onScale: ((Float) -> Unit)? = null
 
+    /**
+     * 信息卡相对默认右上角位置的偏移（像素）。由卡片拖动热区写回，
+     * [drawInfoPanel] 绘制时叠加；null/0 表示默认位置。
+     */
+    var panelOffsetX: Float = 0f
+    var panelOffsetY: Float = 0f
+
+    /** 最近一次信息卡的屏幕矩形（含偏移），供外部拖动热区对齐。无内容时为 null。 */
+    var panelRect: RectF? = null
+        private set
+
     private var lastX = 0f
     private var lastY = 0f
     private var lastSpan = 0f
@@ -639,12 +650,26 @@ class HintView(context: Context) : View(context) {
         }
 
         val boxWidth = maxWidth + pad * 2
-        val right = (width - rightMargin).coerceAtLeast(boxWidth)
-        val left = right - boxWidth
-        val rect = RectF(left, top, right, top + height)
+        val baseRight = (width - rightMargin).coerceAtLeast(boxWidth)
+        val baseLeft = baseRight - boxWidth
+        // 叠加用户拖动偏移，并整体夹在 View 边界内，避免拖出屏幕找不回。
+        val maxDx = (width - boxWidth - baseLeft).coerceAtLeast(0f)
+        val minDx = -baseLeft
+        val maxDy = (height - height - top).coerceAtLeast(0f)
+        val minDy = -top
+        val dx = panelOffsetX.coerceIn(minDx, maxDx)
+        val dy = panelOffsetY.coerceIn(minDy, maxDy)
+        if (dx != panelOffsetX || dy != panelOffsetY) {
+            panelOffsetX = dx
+            panelOffsetY = dy
+        }
+        val left = baseLeft + dx
+        val right = baseRight + dx
+        val rect = RectF(left, top + dy, right, top + height + dy)
+        panelRect = RectF(rect)
         canvas.drawRoundRect(rect, pad, pad, pillPaint)
 
-        var baseline = top + pad
+        var baseline = top + dy + pad
         for ((index, line) in lines.withIndex()) {
             val paint = if (index == 0) scorePaint else detailPaint
             baseline += paint.textSize

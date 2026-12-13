@@ -55,6 +55,9 @@ data class AnalysisSettings(
      * 对方回合也分析：轮到对方走时用引擎算对方最佳着法，提示显示为橙色。
      */
     val opponentHints: Boolean = false,
+    /** AI 信息卡相对默认右上角位置的拖动偏移（像素）。 */
+    val infoPanelX: Float = 0f,
+    val infoPanelY: Float = 0f,
     /** 实时跟随方式。 */
     val trackingMode: TrackingMode = TrackingMode.HIGHLIGHT,
     /** 实时识别模式的识别间隔（毫秒）。 */
@@ -138,6 +141,8 @@ object SettingsStore {
     private const val KEY_LIVE_LABELS = "live_labels"
     private const val KEY_AUTO_ANALYZE = "auto_analyze"
     private const val KEY_OPPONENT_HINTS = "opponent_hints"
+    private const val KEY_INFO_PANEL_X = "info_panel_x"
+    private const val KEY_INFO_PANEL_Y = "info_panel_y"
     private const val KEY_TRACKING_MODE = "tracking_mode"
     private const val KEY_RECOGNITION_INTERVAL = "recognition_interval"
     private const val KEY_GAME_SOURCE = "game_source"
@@ -178,6 +183,8 @@ object SettingsStore {
             liveLabels = prefs.getBoolean(KEY_LIVE_LABELS, defaults.liveLabels),
             autoAnalyze = prefs.getBoolean(KEY_AUTO_ANALYZE, defaults.autoAnalyze),
             opponentHints = prefs.getBoolean(KEY_OPPONENT_HINTS, defaults.opponentHints),
+            infoPanelX = prefs.getFloat(KEY_INFO_PANEL_X, defaults.infoPanelX),
+            infoPanelY = prefs.getFloat(KEY_INFO_PANEL_Y, defaults.infoPanelY),
             trackingMode = TrackingMode.fromKey(
                 prefs.getString(KEY_TRACKING_MODE, defaults.trackingMode.key),
             ),
@@ -208,6 +215,8 @@ object SettingsStore {
             .putBoolean(KEY_LIVE_LABELS, settings.liveLabels)
             .putBoolean(KEY_AUTO_ANALYZE, settings.autoAnalyze)
             .putBoolean(KEY_OPPONENT_HINTS, settings.opponentHints)
+            .putFloat(KEY_INFO_PANEL_X, settings.infoPanelX)
+            .putFloat(KEY_INFO_PANEL_Y, settings.infoPanelY)
             .putString(KEY_TRACKING_MODE, settings.trackingMode.key)
             .putLong(KEY_RECOGNITION_INTERVAL, settings.recognitionIntervalMs)
             .putString(KEY_GAME_SOURCE, settings.gameSource.key)

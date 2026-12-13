@@ -172,6 +172,12 @@ class OverlayService : Service() {
     private var wm: WindowManager? = null
     private var hintView: HintView? = null
     private var hintParams: WindowManager.LayoutParams? = null
+
+    /** 只覆盖 AI 信息卡的透明拖动热区：HintView 整窗触摸穿透，卡片单独可拖。 */
+    private var panelDragView: View? = null
+    private var panelDragParams: WindowManager.LayoutParams? = null
+    private var panelAlignHandler: Handler? = null
+    private var panelAlignRunning = false
     private var trigger: TextView? = null
     private var triggerParams: WindowManager.LayoutParams? = null
     private var sideChip: TextView? = null
@@ -502,6 +508,8 @@ class OverlayService : Service() {
 
         val hint = HintView(this).apply {
             showCellLabels = settings.showCellLabels
+            panelOffsetX = settings.infoPanelX
+            panelOffsetY = settings.infoPanelY
         }
         val hp = WindowManager.LayoutParams(
             screenWidth,
@@ -519,6 +527,25 @@ class OverlayService : Service() {
             y = 0
         }
         manager.addView(hint, hp)
+
+        // 信息卡拖动热区：透明、可触摸、不抢焦点，位置/尺寸跟随卡片矩形。
+        val dragView = View(this)
+        val dp = WindowManager.LayoutParams(
+            1, 1,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+        dragView.setOnTouchListener(PanelDragTouch(hint))
+        manager.addView(dragView, dp)
+        panelDragView = dragView
+        panelDragParams = dp
 
         val size = (62 * density).toInt()
         val button = TextView(this).apply {
@@ -707,6 +734,7 @@ class OverlayService : Service() {
         overlayVisible = true
         overlayExtra = false
 
+        startPanelAlignLoop()
         warmUpAsync()
         startForegroundWatch()
         applyTrackingLayout()
@@ -742,9 +770,11 @@ class OverlayService : Service() {
         liveRefs = null
         overlayExtra = false
         stopForegroundWatch()
+        stopPanelAlignLoop()
         val manager = wm
         if (manager != null) {
             hintView?.let { runCatching { manager.removeView(it) } }
+            panelDragView?.let { runCatching { manager.removeView(it) } }
             trigger?.let { runCatching { manager.removeView(it) } }
             sideChip?.let { runCatching { manager.removeView(it) } }
             labelChip?.let { runCatching { manager.removeView(it) } }
@@ -754,6 +784,8 @@ class OverlayService : Service() {
             opponentChip?.let { runCatching { manager.removeView(it) } }
         }
         hintView = null
+        panelDragView = null
+        panelDragParams = null
         trigger = null
         hintParams = null
         triggerParams = null
@@ -4046,6 +4078,101 @@ class OverlayService : Service() {
                     } else {
                         keepTriggerOutOfBoard(params)
                         moveAll(manager)
+                    }
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /** 信息卡拖动热区对齐：每帧把透明热区贴到 HintView 画出的卡片矩形。 */
+    private fun startPanelAlignLoop() {
+        if (panelAlignRunning) return
+        panelAlignRunning = true
+        val h = Handler(Looper.getMainLooper())
+        panelAlignHandler = h
+        val tick = object : Runnable {
+            override fun run() {
+                if (!panelAlignRunning) return
+                alignPanelDrag()
+                h.postDelayed(this, 60L)
+            }
+        }
+        h.post(tick)
+    }
+
+    private fun stopPanelAlignLoop() {
+        panelAlignRunning = false
+        panelAlignHandler?.removeCallbacksAndMessages(null)
+        panelAlignHandler = null
+    }
+
+    private fun alignPanelDrag() {
+        val hv = hintView ?: return
+        val dv = panelDragView ?: return
+        val dp = panelDragParams ?: return
+        val rect = hv.panelRect
+        val manager = wm ?: return
+        if (rect == null || hv.visibility != View.VISIBLE ||
+            rect.width() < 4f || rect.height() < 4f
+        ) {
+            if (dv.visibility != View.GONE) dv.visibility = View.GONE
+            return
+        }
+        if (dv.visibility != View.VISIBLE) dv.visibility = View.VISIBLE
+        val w = rect.width().toInt().coerceAtLeast(8)
+        val hgt = rect.height().toInt().coerceAtLeast(8)
+        val x = rect.left.toInt()
+        val y = rect.top.toInt()
+        if (dp.width != w || dp.height != hgt || dp.x != x || dp.y != y) {
+            dp.width = w
+            dp.height = hgt
+            dp.x = x
+            dp.y = y
+            runCatching { manager.updateViewLayout(dv, dp) }
+        }
+    }
+
+    /**
+     * 拖动 AI 信息卡：位移直接写回 HintView 的 panelOffset 并刷新，
+     * 松手持久化到设置。热区窗口本身不移动（它每帧跟随卡片矩形）。
+     */
+    private inner class PanelDragTouch(private val hint: HintView) : View.OnTouchListener {
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var startDx = 0f
+        private var startDy = 0f
+        private var moved = false
+
+        override fun onTouch(view: View, event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startDx = hint.panelOffsetX
+                    startDy = hint.panelOffsetY
+                    moved = false
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (abs(dx) > 8f || abs(dy) > 8f) moved = true
+                    if (moved) {
+                        hint.panelOffsetX = startDx + dx
+                        hint.panelOffsetY = startDy + dy
+                        hint.invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
+                        settings = settings.copy(
+                            infoPanelX = hint.panelOffsetX,
+                            infoPanelY = hint.panelOffsetY,
+                        )
+                        SettingsStore.save(this@OverlayService, settings)
                     }
                     return true
                 }
