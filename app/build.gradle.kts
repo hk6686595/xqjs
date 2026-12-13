@@ -6,12 +6,31 @@ android {
     namespace = "com.xq.assist"
     compileSdk = 36
 
+    // MantleDB 云端统计的命名空间/密钥从 local.properties（不入库）或环境变量注入；
+    // 未配置时为空串，App 仅做本机记录，设置页提示「未配置密钥」。
+    val localProps = java.util.Properties().apply {
+        val f = rootProject.file("local.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+    }
+    fun mantleValue(name: String, env: String): String =
+        (localProps.getProperty(name) ?: System.getenv(env) ?: "")
+            .trim().removeSurrounding("\"")
+    val mantleNamespace = mantleValue("mantle.namespace", "MANTLE_NAMESPACE")
+    val mantleKey = mantleValue("mantle.key", "MANTLE_KEY")
+
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "com.xq.assist"
         minSdk = 29
         targetSdk = 36
-        versionCode = 66
-        versionName = "0.11.11"
+        versionCode = 67
+        versionName = "0.12.0"
+
+        buildConfigField("String", "MANTLE_NAMESPACE", "\"$mantleNamespace\"")
+        buildConfigField("String", "MANTLE_KEY", "\"$mantleKey\"")
 
         ndk {
             // 真机 arm64；雷电模拟器 x86_64（用于开发期联调）

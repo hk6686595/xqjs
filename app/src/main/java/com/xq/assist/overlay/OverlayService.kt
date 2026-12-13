@@ -450,8 +450,16 @@ class OverlayService : Service() {
             ACTION_SHOW -> {
                 instance = this
                 showOverlay()
+                runCatching {
+                    com.xq.assist.stats.StatsRepository.recordSessionStart(this, "overlay")
+                    com.xq.assist.stats.StatsRepository.recordDeviceInfo(this)
+                    com.xq.assist.stats.SyncManager.start(this)
+                }
             }
             ACTION_HIDE -> {
+                runCatching {
+                    com.xq.assist.stats.StatsRepository.recordSessionEnd(this, "hide")
+                }
                 hideOverlay()
                 stopSelf()
             }
@@ -488,6 +496,9 @@ class OverlayService : Service() {
     override fun onDestroy() {
         cancelRequested = true
         analysisToken++
+        runCatching {
+            com.xq.assist.stats.StatsRepository.recordSessionEnd(this, "destroy")
+        }
         hideOverlay()
         instance = null
         super.onDestroy()
@@ -2464,6 +2475,32 @@ class OverlayService : Service() {
         val score = scoreText(outcome.scoreCp, outcome.mateIn, sideToMove, perspective)
         val notation = move?.let { Notation.notate(recognition.board, it) }
         val engineError = outcome.error?.takeIf { it.isNotBlank() }
+        runCatching {
+            com.xq.assist.stats.StatsRepository.recordAnalysis(
+                this@OverlayService,
+                com.xq.assist.stats.AnalysisRecord(
+                    ts = System.currentTimeMillis(),
+                    mode = if (opponentHint) "opponent" else "auto",
+                    gameSource = settings.gameSource.key,
+                    engineKind = settings.engineKind.key,
+                    fen = Fen.serialize(recognition.board, sideToMove),
+                    bestMove = move?.let { com.xq.assist.core.Iccs.toIccs(it) },
+                    notation = notation,
+                    scoreCp = outcome.scoreCp,
+                    mateIn = outcome.mateIn,
+                    depth = outcome.depth,
+                    nodes = outcome.nodes,
+                    elapsedMs = outcome.elapsedMs.toLong(),
+                    sideToMove = sideToMove,
+                    perspective = perspective,
+                    flipped = recognition.flipped,
+                    pieceCount = recognition.occupied().size,
+                    issuesCount = recognition.issues.size,
+                    issuesText = recognition.issues.takeIf { it.isNotEmpty() }?.joinToString(";"),
+                    confidence = recognition.alignmentMean(),
+                ),
+            )
+        }
         val notice = when {
             illegal -> "引擎着法不在合法着法内，已忽略"
             move == null && engineError != null -> "引擎失败：$engineError"
@@ -3231,6 +3268,33 @@ class OverlayService : Service() {
                     )
                     // 视角行只由 update() 的 sideText 参数渲染。
                     // 这里再 add 一次会让信息卡把它画两遍（实测截图就是这样）。
+                }
+
+                runCatching {
+                    com.xq.assist.stats.StatsRepository.recordAnalysis(
+                        this@OverlayService,
+                        com.xq.assist.stats.AnalysisRecord(
+                            ts = System.currentTimeMillis(),
+                            mode = "manual",
+                            gameSource = settings.gameSource.key,
+                            engineKind = settings.engineKind.key,
+                            fen = Fen.serialize(result.board, sideGuess.side),
+                            bestMove = move?.let { com.xq.assist.core.Iccs.toIccs(it) },
+                            notation = notation,
+                            scoreCp = engineResult.scoreCp,
+                            mateIn = engineResult.mateIn,
+                            depth = engineResult.depth,
+                            nodes = engineResult.nodes,
+                            elapsedMs = engineResult.elapsedMs.toLong(),
+                            sideToMove = sideGuess.side,
+                            perspective = perspective,
+                            flipped = result.flipped,
+                            pieceCount = result.occupied().size,
+                            issuesCount = result.issues.size,
+                            issuesText = result.issues.takeIf { it.isNotEmpty() }?.joinToString(";"),
+                            confidence = result.alignmentMean(),
+                        ),
+                    )
                 }
 
                 main.post {

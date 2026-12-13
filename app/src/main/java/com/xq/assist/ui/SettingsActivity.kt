@@ -1,6 +1,7 @@
 package com.xq.assist.ui
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
@@ -14,6 +15,9 @@ import com.xq.assist.engine.EngineHolder
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.engine.TrackingMode
 import com.xq.assist.overlay.OverlayService
+import com.xq.assist.stats.StatsDbHelper
+import com.xq.assist.stats.StatsStore
+import com.xq.assist.stats.SyncManager
 
 /**
  * 分析参数与诊断。主界面只留常用入口，细节全在这里，
@@ -33,6 +37,11 @@ class SettingsActivity : Activity() {
     private lateinit var recognitionInterval: Design.SegmentedControl
     private lateinit var opponentSwitch: Design.SwitchRow
     private lateinit var note: TextView
+
+    private lateinit var cloudSwitch: Design.SwitchRow
+    private lateinit var cloudStatus: TextView
+    private lateinit var cloudStats: TextView
+    private lateinit var syncButton: TextView
 
     private var settings = AnalysisSettings()
     private var syncing = false
@@ -111,6 +120,8 @@ class SettingsActivity : Activity() {
             card.addView(diagnosticSwitch)
         })
 
+        content.addView(buildCloudCard())
+
         root.addView(
             ScrollView(this).apply {
                 isFillViewport = true
@@ -120,6 +131,45 @@ class SettingsActivity : Activity() {
         )
         Design.padForSystemBars(root)
         return root
+    }
+
+    private fun buildCloudCard(): View {
+        val card = Design.card(this)
+        card.addView(Design.label(this, "云端统计与同步"))
+
+        cloudSwitch = Design.SwitchRow(this)
+        card.addView(cloudSwitch)
+
+        cloudStatus = Design.subtitle(this, "").apply {
+            setPadding(Design.dp(this@SettingsActivity, 2f),
+                Design.dp(this@SettingsActivity, 8f), 0, 0)
+            setTextColor(Palette.INK_SOFT)
+        }
+        card.addView(cloudStatus)
+
+        cloudStats = Design.subtitle(this, "").apply {
+            setPadding(Design.dp(this@SettingsActivity, 2f),
+                Design.dp(this@SettingsActivity, 6f), 0, 0)
+            setTextColor(Palette.INK_FAINT)
+        }
+        card.addView(cloudStats)
+
+        syncButton = Design.button(this, "立即同步", primary = false).apply {
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            lp.topMargin = Design.dp(this@SettingsActivity, 12f)
+            layoutParams = lp
+            setOnClickListener {
+                if (!isEnabled) return@setOnClickListener
+                SyncManager.syncNow(applicationContext)
+                text = "同步中…"
+                postDelayed({ loadCloudStats() }, 3000L)
+            }
+        }
+        card.addView(syncButton)
+        return card
     }
 
     private fun buildToolbar(): View {
@@ -257,7 +307,115 @@ class SettingsActivity : Activity() {
         ) { checked ->
             if (!syncing) persist { it.copy(saveDiagnosticFrame = checked) }
         }
+        cloudSwitch.bind(
+            "启用云端上报",
+            "匿名上报机型、使用次数/时长与象棋日志到 MantleDB；首次开启需同意，可随时关闭",
+            StatsStore.isCloudEnabled(this),
+        ) { checked ->
+            if (!syncing) onCloudToggle(checked)
+        }
         syncing = false
+
+        loadCloudStats()
+    }
+
+    private fun onCloudToggle(checked: Boolean) {
+        if (!checked) {
+            StatsStore.setCloudEnabled(this, false)
+            render()
+            return
+        }
+
+        if (!StatsStore.hasConsent(this)) {
+            AlertDialog.Builder(this)
+                .setTitle("云端统计与日志上报")
+                .setMessage(
+                    "开启后将匿名上报：机型与系统版本、使用次数与时长、" +
+                        "象棋分析日志（FEN、着法、评分、深度、耗时、时间）到第三方 MantleDB 云存储。\n\n" +
+                        "设备使用随机匿名 ID（不读 ANDROID_ID 等硬件标识），完整日志同时保存在本机，" +
+                        "可随时在本页关闭。\n\n" +
+                        "请注意：MantleDB 为匿名 JSON 存储，命名空间写密钥打包在应用内，" +
+                        "存在被反编译提取、数据被他人读写或刷量的风险，请勿将其视为强隐私保障。",
+                )
+                .setPositiveButton("同意并开启") { _, _ ->
+                    StatsStore.setConsent(this, true)
+                    SyncManager.start(applicationContext)
+                    SyncManager.syncNow(applicationContext)
+                    render()
+                }
+                .setNegativeButton("取消") { _, _ ->
+                    StatsStore.setCloudEnabled(this, false)
+                    render()
+                }
+                .setOnCancelListener {
+                    StatsStore.setCloudEnabled(this, false)
+                    render()
+                }
+                .show()
+            return
+        }
+
+        StatsStore.setCloudEnabled(this, true)
+        SyncManager.start(applicationContext)
+        SyncManager.syncNow(applicationContext)
+        render()
+    }
+
+    private fun loadCloudStats() {
+        val app = applicationContext
+        Thread {
+            val db = StatsDbHelper(app)
+            val stats = try {
+                db.localStats()
+            } finally {
+                db.close()
+            }
+            val enabled = StatsStore.isCloudEnabled(app)
+            val consent = StatsStore.hasConsent(app)
+            val ns = StatsStore.effectiveNamespace(app)
+            val key = StatsStore.effectiveKey(app)
+            val lastOk = StatsStore.lastSyncOkTs(app)
+            val err = StatsStore.lastSyncError(app)
+            val ready = enabled && consent && ns.isNotBlank() && key.isNotBlank()
+
+            runOnUiThread {
+                if (isFinishing) return@runOnUiThread
+
+                val configLine = when {
+                    !enabled -> "云端上报已关闭；本机仍记录使用情况与象棋日志"
+                    !consent -> "尚未同意上报"
+                    ns.isBlank() || key.isBlank() ->
+                        "已开启，但未配置 MantleDB 命名空间/密钥（仅本机记录）"
+                    else -> "命名空间：$ns"
+                }
+                val syncLine: String? = when {
+                    !ready -> null
+                    err != null -> "同步：$err"
+                    lastOk > 0 -> "上次同步：${
+                        java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+                            .format(java.util.Date(lastOk))
+                    }"
+                    else -> "同步：等待首次上报"
+                }
+                cloudStatus.text = listOfNotNull(configLine, syncLine).joinToString("\n")
+
+                cloudStats.text =
+                    "本机：分析 ${stats.analyzeCount} 次" +
+                    "（手动 ${stats.manualCount}/自动 ${stats.autoCount}/对方 ${stats.opponentCount}）" +
+                    " · 使用 ${formatDuration(stats.totalActiveMs)}" +
+                    " · 待同步 ${stats.pendingLogs} 条"
+
+                syncButton.isEnabled = ready
+                syncButton.alpha = if (ready) 1f else 0.5f
+                if (syncButton.text != "同步中…") syncButton.text = "立即同步"
+            }
+        }.start()
+    }
+
+    private fun formatDuration(ms: Long): String {
+        if (ms <= 0) return "0 分钟"
+        val min = ms / 60_000
+        return if (min < 60) "${min} 分钟" else "${min / 60} 小时 ${min % 60} 分"
     }
 
     private fun sideIndex(side: Int): Int = when (side) {

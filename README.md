@@ -353,6 +353,41 @@ python tools\npz_to_bin.py
 逐格对拍（两张满盘、三张中局、一张关卡页）。满盘与中局应当全对；
 关卡页 `4.jpg` 因棋子更小会失配，这是已知限制，不计入失败。
 
+## 云端统计与隐私（MantleDB + 本地 SQLite）
+
+v0.12.0 起，App 可把使用统计与象棋日志同步到 [MantleDB](https://mantledb.sh/)
+（匿名 JSON KV，服务端 SQLite-backed）。**默认只写本机、不上报**；首次在
+「设置 → 云端统计与同步」打开开关时会弹同意说明，可随时关闭。
+
+- **采集内容**：机型/系统/ABI/分辨率与 App 版本、使用次数与悬浮层开启时长、
+  每次分析的象棋日志（FEN、ICCS/中文着法、评分、深度、节点、耗时、轮走方、模式）。
+- **匿名标识**：首次启动随机生成 UUID（不读 ANDROID_ID 等硬件 ID），清数据即重置。
+- **本地存储**：`xq_stats.db`（SQLite，位于 `/data/data/com.xq.assist/databases/`），
+  含 `device` / `usage_session` / `usage_event` / `chess_log` / `kv_meta` 五张表；
+  全量日志只保存在本机，不提供 `.sqlite` 文件导出。
+- **云端建模**（免费档 100 entry、单 entry 64KB、1 万请求/天）：
+  `devices/<uuid>` 设备档案与累计计数、`logs/<uuid>` 最近日志摘要（有界覆盖）、
+  `stats.installs` 装机计数（increment 原子加，不去重，卸载重装/刷量会偏）。
+  全局用户/装机数在 MantleDB 侧用 `GET /v2/list/<ns>` 与 `/v2/export/<ns>` 查看。
+
+**配置 MantleDB**（一次性）：
+
+1. 选定小写命名空间 `<ns>`，访问 `GET https://mantledb.sh/v2/claim/<ns>` 拿到写密钥
+   （响应里的 `key`，只显示一次）。
+2. 写入不入库的 `local.properties`（或用环境变量 `MANTLE_NAMESPACE` / `MANTLE_KEY`）：
+
+   ```properties
+   mantle.namespace=<ns>
+   mantle.key=<claim 返回的 key>
+   ```
+
+   构建时经 BuildConfig 注入；未配置时 App 仅做本机记录，设置页提示「未配置密钥」，不崩溃。
+
+> **安全边界**：claim 后写操作需 `X-Mantle-Key`，但该 key 打包在 APK 内，反编译可提取，
+> 拿到者可读/写/刷该命名空间；未 claim 的命名空间任何人都能读写。因此详细象棋日志默认
+> 仅存本机、云端只发有界摘要，且云同步默认关闭、需用户同意。要彻底解决密钥保管与去重，
+> 需自建持密钥的中间层（Cloudflare Worker / 自有服务），本期未包含。
+
 ## 已知限制 / 风险
 
 - **手动触发**：点「分」才分析，不做常驻自动识别（省电，也不那么容易被
