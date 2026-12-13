@@ -518,8 +518,7 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -1662,14 +1661,37 @@ class OverlayService : Service() {
             return 1500L
         }
 
-        // 提示悬浮窗带 FLAG_SECURE，录屏帧里本来就不含箭头/圆圈/标注，
-        // 直接抓帧即可；不再每秒隐藏/恢复，避免悬浮层闪烁。
-        val frame = captureStableFrame(capture, candidates.first()) ?: run {
-            setRecognitionInfo(listOf("等待画面稳定…"))
-            return 300L
+        // 已去掉 FLAG_SECURE（否则系统录屏/投屏把助手区域涂黑）。抓帧前把
+        // 整个提示悬浮层临时设为 INVISIBLE，等一帧合成后再抓，录屏帧干净、
+        // 识别不被箭头/信息卡污染；抓完无论成败都恢复 VISIBLE。
+        setHintOverlayVisible(false)
+        try {
+            val frame = captureStableFrame(capture, candidates.first()) ?: run {
+                setRecognitionInfo(listOf("等待画面稳定…"))
+                return 300L
+            }
+            val started = System.nanoTime()
+            val recognized = recognizeBoardLoop(frame, det, candidates)
+            return recognizeFrameAndAdvance(
+                frame, recognized, det, candidates, capture, started,
+            )
+        } finally {
+            setHintOverlayVisible(true)
         }
-        val started = System.nanoTime()
-        val recognized = recognizeBoardLoop(frame, det, candidates)
+    }
+
+    /**
+     * 抓帧后的识别与轮次推进。frame 的 recycle、marker/probe 扫描都在这里，
+     * 由 [recognitionStep] 在提示层临时隐藏期间调用。
+     */
+    private fun recognizeFrameAndAdvance(
+        frame: Bitmap,
+        recognized: Pair<Recognition, Calibration>?,
+        det: YoloDetector,
+        candidates: List<Calibration>,
+        capture: ScreenCaptureService,
+        started: Long,
+    ): Long {
         // 游戏「最后一步」高亮用上一帧局面验证着法（MarkerTurn），不再按
         // 绿色像素多少猜起点/落点——吃子时被吃子格也可能像素更高。
         val marker = recognized?.let { rec ->
@@ -2059,6 +2081,25 @@ class OverlayService : Service() {
             hintView?.clearBoardOverlay()
             hintView?.clearCard()
         }
+    }
+
+    /**
+     * 整窗切换提示层可见性并等一帧合成。抓屏在识别线程，View 操作必须回主线程；
+     * 隐藏后等 ~120ms 让 SurfaceFlinger 出一帧不含悬浮层的画面，再抓才干净。
+     */
+    private fun setHintOverlayVisible(visible: Boolean) {
+        val hv = hintView ?: return
+        val dp = panelDragView
+        val latch = java.util.concurrent.CountDownLatch(1)
+        main.post {
+            runCatching {
+                hv.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+                dp?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+                hv.invalidate()
+            }
+            hv.postDelayed({ latch.countDown() }, if (visible) 30L else 130L)
+        }
+        runCatching { latch.await(400, java.util.concurrent.TimeUnit.MILLISECONDS) }
     }
 
     /** 两帧亮度差达到稳定阈值才算可以识别；等不到就下一轮重试。 */
