@@ -655,7 +655,10 @@ class HintView(context: Context) : View(context) {
         // 叠加用户拖动偏移，并整体夹在 View 边界内，避免拖出屏幕找不回。
         val maxDx = (width - boxWidth - baseLeft).coerceAtLeast(0f)
         val minDx = -baseLeft
-        val maxDy = (height - height - top).coerceAtLeast(0f)
+        // 纵向：默认卡片占 [top, top+height]。向下最多让底边贴 View 底，
+        // 向上最多让顶边贴 View 顶（dy=-top）。旧公式 height-height-top
+        // 恒为 -top 再被 coerceAtLeast(0) 夹成 0，导致向下完全锁死。
+        val maxDy = (this.height - (top + height)).coerceAtLeast(0f)
         val minDy = -top
         val dx = panelOffsetX.coerceIn(minDx, maxDx)
         val dy = panelOffsetY.coerceIn(minDy, maxDy)
