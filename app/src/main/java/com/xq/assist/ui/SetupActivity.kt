@@ -13,7 +13,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.xq.assist.capture.Calibration
 import com.xq.assist.capture.CalibrationStore
-import com.xq.assist.capture.YoloDetector
+import com.xq.assist.capture.TemplateDetector
 import com.xq.assist.engine.SettingsStore
 import com.xq.assist.overlay.OverlayService
 import com.xq.assist.service.ScreenCaptureService
@@ -21,10 +21,10 @@ import com.xq.assist.service.ScreenCaptureService
 /**
  * 定标页：抓一帧当前画面 → 点左上/右下两个交叉点 →（自动微调）→ 保存。
  *
- * 页面结构与旧项目（模板匹配版）一致，但「自动微调」换了实现：旧版要跑
- * 80 组网格搜索（5–15 秒），这里只用 YOLO 检测一次（0.2–1 秒）把检测框
- * 中心拟合回真实网格。**保存始终可用**：微调失败时保留用户点的两点，
- * 不能把它一起禁掉，否则用户会以为定标坏了。
+ * 「自动微调」走模板对齐搜索：在用户点的两角附近用 14×14 快速分数抛光、
+ * ±32px 粗搜，再做全分辨率细搜，把网格校正到真实交叉点，满盘通常数秒。
+ * **保存始终可用**：微调失败时保留用户点的两点，不能把保存一起禁掉，
+ * 否则用户会以为定标坏了。
  *
  * 放大按钮保留：截图缩小到约 0.37 倍显示时，指尖 1px 对应原图 2.7px，
  * 对准交叉点需要它。
@@ -40,7 +40,7 @@ class SetupActivity : Activity() {
     private lateinit var btnReset: TextView
     private lateinit var btnSave: TextView
 
-    /** 自动微调进行中（YOLO 检测一次即可，通常 0.2–1 秒）。 */
+    /** 自动微调进行中（模板对齐搜索，满盘可能数秒）。 */
     private var refining = false
 
     companion object {
@@ -309,10 +309,9 @@ class SetupActivity : Activity() {
     /**
      * 自动微调：用模板识别的对齐质量搜索把定标校正到真实网格。
      *
-     * 模板方案与 YOLO 的本质差异：YOLO 的检测框自带棋子位置，可以「框心 ->
-     * 交叉点」做最小二乘；模板方案是**按定标取样**，网格错了就认不准，
-     * 所以只能用 [CalibrationRefiner] 在网格附近搜索，直到局面合法且对齐
-     * 平均置信度达标。这条路与旧项目（模板匹配版）完全一致。
+     * 模板方案没有检测框回归：棋子位置来自按定标取样的网格，网格错了就认不准，
+     * 所以只能用 [CalibrationRefiner] 在候选网格间搜索，直到局面合法且对齐
+     * 平均置信度达标，而不是把检测框中心拟合回交叉点。
      *
      * 锚点不足/未达标时**必须放弃**：拟合出的网格可能整体偏一格（棋子还在，
      * 但都标错行），那种结果比手动点偏更糟。
@@ -337,7 +336,7 @@ class SetupActivity : Activity() {
             var error: String? = null
             try {
                 val source = SettingsStore.load(this).gameSource
-                val detector = YoloDetector.forSource(applicationContext, source)
+                val detector = TemplateDetector.forSource(applicationContext, source)
                 if (detector == null) {
                     error = "识别模板未就绪"
                 } else {
@@ -367,7 +366,7 @@ class SetupActivity : Activity() {
                         setStep("✓", "网格已对齐，点「保存定标」")
                     }
                     error != null -> setStep("!", "自动微调失败：$error；可保留两点直接保存")
-                    else -> setStep("!", "检测框不足，无法自动对齐；保留你点的两点")
+                    else -> setStep("!", "自动对齐未达标，保留你点的两点，可直接保存")
                 }
             }
         }.start()

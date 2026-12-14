@@ -3,20 +3,13 @@ package com.xq.assist.capture
 import android.graphics.Bitmap
 
 /**
- * 整盘识别适配壳：保留 Yolo 端的 [YoloRecognizer] 入口，内部转调本项目的
- * [Recognizer]（模板 NCC + 笔画 OCR + MLP）。
+ * 整盘识别的薄入口：转调 [TemplateDetector.recognize]，产出 [Recognition]。
  *
- * 产出与原模板匹配版**完全相同的 [Recognition] 结构**，所以悬浮层、分析流程
- * 那边一行都不用改 —— 只是把「怎么识别」换掉了。
- *
- * ## 为什么不再重做一遍规则修复
- *
- * Yolo 端在 [YoloRecognizer] 里做了三遍修复（朝向归一化 / 位置合法性 /
- * 子力上限 / 楚河低置信卒）。本项目的 [Recognizer] 内部**已经完整做过**
- * 阵营聚类、180° 翻转、象马仲裁、超量修复与自检，这里再补一遍只会让两次
- * 纠正互相打架，所以只做字段映射。
+ * 历史上这一层是为了与另一套端的调用入口保持同名而保留的适配壳；识别算法
+ * （阵营聚类、180° 翻转、象马仲裁、超量/非法位置修复、增量复用）全部在
+ * [Recognizer] 内部完成，这里不重复任何修复，只做参数透传与哨兵归一。
  */
-object YoloRecognizer {
+object BoardRecognizer {
 
     /**
      * 识别整盘。
@@ -29,7 +22,7 @@ object YoloRecognizer {
     fun recognize(
         bitmap: Bitmap,
         calibration: Calibration,
-        detector: YoloDetector,
+        detector: TemplateDetector,
         playerSide: Int = AnalysisSide.AUTO,
         forcedSide: Int = AnalysisSide.AUTO,
         checkScene: Boolean = true,
@@ -43,7 +36,13 @@ object YoloRecognizer {
         prior = prior,
     )
 
-    /** 把 Yolo 端的 SIDE_AUTO（-1）统一到 Recognizer 的哨兵。 */
+    /**
+     * 把外部的 AUTO 哨兵统一到 [Recognizer.SIDE_AUTO]。
+     *
+     * 目前 [AnalysisSide.AUTO] 与 [Recognizer.SIDE_AUTO] 都是 -1，本函数实际是
+     * 恒等转换；保留它是为了让两个哨兵来源在语义上仍显式对齐，避免将来某一侧
+     * 改值时静默错位。
+     */
     private fun normaliseSide(side: Int): Int =
         if (side == AnalysisSide.AUTO) Recognizer.SIDE_AUTO else side
 }

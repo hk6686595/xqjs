@@ -12,7 +12,6 @@ import android.view.MotionEvent
 import android.view.View
 import com.xq.assist.capture.Calibration
 import com.xq.assist.capture.CellGuess
-import com.xq.assist.capture.YoloDetector
 import com.xq.assist.core.Board
 import com.xq.assist.core.Move
 import com.xq.assist.core.Pieces
@@ -186,14 +185,6 @@ class HintView(context: Context) : View(context) {
         infoLines: List<String> = emptyList(),
         sideText: String = "",
         cells: List<CellGuess>? = null,
-        /**
-         * 本次识别拟合出的定标修正；传 null 表示「沿用上一次」。
-         *
-         * 一次分析里 update() 会被调用很多次（识别中、思考中、出招…），
-         * 只有识别成功那几次拿得到 fit。若每次都重置成单位变换，后面那些
-         * 调用又会把圆圈画偏回去 —— 所以缺省是保持，不是清空。
-         */
-        fit: YoloDetector.GridFit? = null,
         /** 对方回合的提示：箭头/圆圈/评分用橙色。 */
         orange: Boolean = false,
     ) {
@@ -208,8 +199,6 @@ class HintView(context: Context) : View(context) {
         this.orangeHint = orange
         // 新提示出现，棋盘图层重新可见
         this.boardOverlayHidden = false
-        // 定标修正只在识别成功时才有新值，其余调用沿用上一次
-        if (fit != null) this.gridFit = fit
         // 传 null 表示「保留现有标注」，传空列表表示「清空」。
         // 之前依赖 update()/setCells() 两次独立调用，一旦某个分支只调了
         // update()，标注就会停在旧值或空值上。
@@ -339,9 +328,6 @@ class HintView(context: Context) : View(context) {
         invalidate()
     }
 
-    /** 识别时的定标修正（由 YoloDetector 拟合，见 GridFit 的说明）。 */
-    var gridFit: YoloDetector.GridFit = YoloDetector.GridFit()
-
     /** 复用的数组，避免每次 onDraw 分配；getLocationOnScreen 需要它。 */
     private val screenOrigin = IntArray(2)
 
@@ -359,19 +345,13 @@ class HintView(context: Context) : View(context) {
         return w to h
     }
 
-    /** 识别用的格坐标 -> 屏幕上应该画的位置（处理黑白视角翻转 + 定标修正）。 */
+    /** 识别用的格坐标 -> 屏幕上应该画的位置（处理黑白视角翻转）。 */
     private fun gridPoint(x: Int, y: Int): PointF? {
         val cal = calibration ?: return null
         val gx = if (flipped) Board.COLS - 1 - x else x
         val gy = if (flipped) Board.ROWS - 1 - y else y
-        // 检测器归格时用的是 grid ≈ k*raw + t；要让画的位置与识别一致，
-        // 必须做逆变换 raw ≈ (gx - t) / k，再乘回原始定标。
-        // 不做这一步，圆圈会整体偏 —— 实测用户截图上偏了约 9px。
-        val fit = gridFit
-        val rawX = if (fit.kx != 0f) (gx - fit.tx) / fit.kx else gx.toFloat()
-        val rawY = if (fit.ky != 0f) (gy - fit.ty) / fit.ky else gy.toFloat()
         val (refW, refH) = referenceSize(cal)
-        val (px, py) = cal.point(rawX, rawY, refW, refH)
+        val (px, py) = cal.point(gx.toFloat(), gy.toFloat(), refW, refH)
         // cal.point 给出的是整屏像素坐标；View 坐标要扣掉窗口自己在屏幕上的原点。
         getLocationOnScreen(screenOrigin)
         return PointF(px - screenOrigin[0], py - screenOrigin[1])

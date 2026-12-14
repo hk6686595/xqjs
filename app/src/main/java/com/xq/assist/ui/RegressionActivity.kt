@@ -12,8 +12,8 @@ import android.widget.TextView
 import com.xq.assist.capture.CalibrationStore
 import com.xq.assist.capture.GameSource
 import com.xq.assist.capture.TemplateSet
-import com.xq.assist.capture.YoloDetector
-import com.xq.assist.capture.YoloRecognizer
+import com.xq.assist.capture.TemplateDetector
+import com.xq.assist.capture.BoardRecognizer
 import com.xq.assist.core.Board
 import com.xq.assist.core.Pieces
 
@@ -30,7 +30,7 @@ import com.xq.assist.core.Pieces
 class RegressionActivity : Activity() {
 
     private companion object {
-        /** 类别下标 -> 兵种，顺序必须与训练用 data.yaml / YoloDetector.pieceOf 一致。 */
+        /** 类别下标 -> 兵种，顺序必须与训练用 data.yaml / TemplateDetector.pieceOf 一致。 */
         val CLS_TYPE = intArrayOf(
             Pieces.ROOK, Pieces.HORSE, Pieces.ELEPHANT, Pieces.ADVISOR,
             Pieces.KING, Pieces.CANNON, Pieces.PAWN,
@@ -123,7 +123,7 @@ class RegressionActivity : Activity() {
      */
     private fun runSource(source: GameSource, sb: StringBuilder) {
         sb.append("=== ${source.label}（${source.templateDir}）===\n")
-        val detector = YoloDetector.forSource(applicationContext, source)
+        val detector = TemplateDetector.forSource(applicationContext, source)
         if (detector == null) {
             sb.append("FAIL 模板加载失败\n\n")
             return
@@ -161,7 +161,7 @@ class RegressionActivity : Activity() {
         val cal = calibrations.first()
 
         val started = System.nanoTime()
-        val recognition = YoloRecognizer.recognize(
+        val recognition = BoardRecognizer.recognize(
             bitmap, cal, detector,
             com.xq.assist.engine.AnalysisSettings.SIDE_AUTO,
             com.xq.assist.engine.AnalysisSettings.SIDE_AUTO,

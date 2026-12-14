@@ -6,24 +6,19 @@ import android.util.Log
 import kotlin.math.min
 
 /**
- * 识别适配壳：保留 Yolo 端的 [YoloDetector] 公开接口，内部驱动本项目的
- * **模板 NCC + 笔画 OCR + MLP** 识别器（[Recognizer]）。
+ * 一个游戏来源的识别入口：加载该来源的模板集，对外提供整盘识别、
+ * 检测结果映射与定标精修。
  *
- * ## 为什么需要这个壳
+ * 内部识别核心是 [Recognizer]（模板 NCC + 笔画 OCR + 兵种 MLP），本类只负责：
+ * - 按 [GameSource] 加载各自的模板/模型（两套棋子字形、底色、立体感完全不同，不能混用）；
+ * - 首轮结果明显不可信（棋子太少或对齐均值过低）时，触发一次 [CalibrationRefiner] 精修；
+ * - 把 [Recognition] 映射成旧调用方习惯的 [Detection] 列表。
  *
- * 本项目的非算法层（`OverlayService` / `SetupActivity` / `RegressionActivity` /
- * `HintView`）已经与 Yolo 端逐字对齐，它们只认 `YoloDetector` 这个入口。
- * 把识别算法换成模板方案时，唯一需要改的就是这里 —— 上层一行都不用动。
- *
- * ## 与真 YOLO 的语义差异
- *
- * - 真 YOLO 直接回归棋子中心与类别，网格只用于归格；
- *   模板方案则是**按定标取样**，所以网格必须基本对齐。
- *   为此 [detect] 在首轮结果明显不可信时，会自动调 [CalibrationRefiner] 精修一次。
- * - [lastFit] 恒为单位变换：模板路径没有「框心系统性偏移」。
- * - [lastAnchors] 用有子格的高置信结果回推，供 `Calibration.refined` 做 OLS 精修。
+ * 模板方案按定标取样，网格偏了就认不准，所以定标必须基本对齐；它没有检测框
+ * 回归，也就不存在「框心相对网格的系统性偏移」需要额外修正，绘制层直接用
+ * 定标换算即可（历史上的恒等 GridFit 透传已移除）。
  */
-class YoloDetector private constructor(
+class TemplateDetector private constructor(
     internal val source: GameSource,
     internal val templates: TemplateSet,
 ) {
@@ -37,12 +32,12 @@ class YoloDetector private constructor(
         /**
          * 对齐均值低于此值即视为「网格不可信」。
          *
-         * 与旧版 CalibrationPicker.usable 的 0.55 一致；供悬浮层判断是否需要
-         * 触发一次精修，避免各写一个阈值。
+         * 与定标页旧版 usable 的 0.55 一致；供悬浮层判断是否需要触发一次精修，
+         * 避免各写一个阈值。
          */
         const val MIN_ALIGN = 0.55f
 
-        /** 参与定标精修的锚点最低置信度（与 Yolo 端 REFINE_MIN_CONF 一致）。 */
+        /** 参与定标精修的锚点最低置信度。 */
         private const val ANCHOR_MIN_CONF = 0.85f
 
         /** 自动精修的单次时间预算。只应作为「所有候选都失败」后的最后手段调用。 */
@@ -51,10 +46,10 @@ class YoloDetector private constructor(
         /**
          * 为某个游戏来源构造检测器。
          *
-         * 该游戏的模板没就位时返回 null（与 Yolo 端「模型缺失」等价）：
+         * 该游戏的模板没就位时返回 null（与「模型缺失」等价）：
          * 绝不能拿另一套棋子模板去认，两套画法完全不同。
          */
-        fun forSource(context: Context, source: GameSource): YoloDetector? {
+        fun forSource(context: Context, source: GameSource): TemplateDetector? {
             val assets = try {
                 context.assets
             } catch (t: Throwable) {
@@ -64,16 +59,12 @@ class YoloDetector private constructor(
                 Log.w(TAG, "no templates for ${source.key} (${source.templateDir})")
                 return null
             }
-            return YoloDetector(source, TemplateSet.load(assets, source))
+            return TemplateDetector(source, TemplateSet.load(assets, source))
         }
     }
 
-    /** 原生推理是否可用。模板方案加载即成功，保留字段以匹配上游用法。 */
+    /** 模板方案加载即成功，保留字段以匹配旧调用方用法。 */
     var isLoaded: Boolean = false
-        private set
-
-    /** 最近一次 [detect] 的定标修正；模板方案恒为单位变换。 */
-    var lastFit: GridFit = GridFit()
         private set
 
     /** 最近一次 [detect] 的高置信有子格锚点（整屏像素），供定标精修使用。 */
@@ -101,7 +92,7 @@ class YoloDetector private constructor(
         isLoaded = false
     }
 
-    /** 一次检测结果（与 Yolo 端结构一致）。 */
+    /** 一次归格检测结果。 */
     data class Detection(
         val cellX: Int,
         val cellY: Int,
@@ -112,27 +103,10 @@ class YoloDetector private constructor(
     )
 
     /**
-     * 一次归格用到的「定标修正」。
-     *
-     * 模板方案不产生系统性偏移，恒为单位变换；保留该类型是因为
-     * [Recognition.gridFit] 与 [HintView] 都依赖它。
-     */
-    data class GridFit(
-        val kx: Float = 1f,
-        val tx: Float = 0f,
-        val ky: Float = 1f,
-        val ty: Float = 0f,
-    ) {
-        val isIdentity: Boolean
-            get() = kotlin.math.abs(kx - 1f) < 1e-4f && kotlin.math.abs(tx) < 1e-4f &&
-                kotlin.math.abs(ky - 1f) < 1e-4f && kotlin.math.abs(ty) < 1e-4f
-    }
-
-    /**
      * 按定标识别整盘并归格，返回每颗棋子的 [Detection]。
      *
-     * 首轮结果明显不可信（棋子太少或对齐均值过低）时自动精修定标再识别一次，
-     * 这样上层「点两点就分析」的流程在模板算法下依然可用。
+     * [detect] 与 [recognize] 都走这里，保证「归格」与「识别」用的是
+     * 同一次结果与同一份定标，不会各跑一遍、互相不一致。
      */
     fun detect(
         bitmap: Bitmap,
@@ -143,8 +117,8 @@ class YoloDetector private constructor(
         val (cw, ch) = calibration.cellSize(bitmap.width, bitmap.height)
         val cellPx = min(cw, ch)
         result.occupied().map { cell ->
-            // alignmentConfidence 是「网格对齐可信度」，反过来就是偏离比例。
-            // 与 Yolo 端 align = 1 - resid/(cell*0.35) 互逆，量纲一致。
+            // alignmentConfidence 是「网格对齐可信度」，反过来近似偏离比例，
+            // 乘 cell*0.35 换算成像素残差，仅用于诊断。
             val residual = (1f - cell.alignmentConfidence).coerceIn(0f, 1f) * cellPx * 0.35f
             Detection(cell.x, cell.y, cell.piece, cell.confidence, residual)
         }.filter { it.confidence >= conf || conf <= 0f }
@@ -153,8 +127,7 @@ class YoloDetector private constructor(
     /**
      * 整盘识别一次并返回 [Recognition]。
      *
-     * [detect] 与 [YoloRecognizer] 都走这里，保证「归格」与「识别」用的是
-     * **同一次**结果与同一份定标，不会各跑一遍、互相不一致。
+     * [detect] 与 [BoardRecognizer] 都走这里。
      *
      * @param allowRefine 是否允许在结果不可信时自动精修网格。
      *   默认 **false**：候选定标会逐个调用本方法做廉价打分，若每个都触发
@@ -193,7 +166,6 @@ class YoloDetector private constructor(
                 "refined=${used != calibration} incremental=${prior != null}",
         )
 
-        lastFit = GridFit()
         lastCalibration = used
         lastAnchors = result.occupied()
             .filter { it.alignmentConfidence >= ANCHOR_MIN_CONF }

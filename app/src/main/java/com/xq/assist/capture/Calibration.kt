@@ -31,8 +31,8 @@ data class Calibration(
     /**
      * 格坐标 -> 像素坐标。
      *
-     * 参数是 **Float**：用整数会把定标修正（[YoloDetector.GridFit] 的逆变换，
-     * 通常只有零点几格）截断掉，等于没修正，圆圈仍然偏离棋子中心。
+     * 参数用 **Float**：亚像素级的定标换算与微调平移会产生小数格坐标，
+     * 用整数会把这些精度截断，圆圈/箭头就对不准棋子中心。
      */
     fun point(gridX: Float, gridY: Float, width: Int, height: Int): Pair<Float, Float> {
         val u = left + (right - left) * (gridX / 8f)
@@ -53,9 +53,9 @@ data class Calibration(
     /**
      * 像素坐标 -> 网格浮点坐标（0..8 / 0..9）。
      *
-     * 供 YOLO 把检测框心吸附到交叉点用：返回值取整就是格子下标，
-     * 小数部分是「偏离多少格」。**不要求定标像素级精确**的原因就在这——
-     * 检测框本身定位到棋子中心，吸附只是最后一次归格。
+     * 供归格时把棋子中心吸附到交叉点用：返回值取整就是格子下标，
+     * 小数部分是「偏离多少格」。模板方案按定标取样，定标基本对齐即可，
+     * 归格只是最后一步。
      */
     fun gridXOfPx(px: Float, width: Int): Float =
         if (right == left) 0f else (px / width - left) / (right - left) * 8f

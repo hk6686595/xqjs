@@ -25,8 +25,8 @@ import com.xq.assist.capture.LiveTracker
 import com.xq.assist.capture.PixelProbe
 import com.xq.assist.capture.Recognition
 import com.xq.assist.capture.SideGuess
-import com.xq.assist.capture.YoloDetector
-import com.xq.assist.capture.YoloRecognizer
+import com.xq.assist.capture.TemplateDetector
+import com.xq.assist.capture.BoardRecognizer
 import com.xq.assist.core.Board
 import com.xq.assist.core.Fen
 import com.xq.assist.core.Iccs
@@ -237,7 +237,7 @@ class OverlayService : Service() {
     private var trackingPaused = false
 
     @Volatile
-    private var detector: YoloDetector? = null
+    private var detector: TemplateDetector? = null
 
     @Volatile
     private var detectorSource: GameSource? = null
@@ -1058,7 +1058,7 @@ class OverlayService : Service() {
     /**
      * 实时跟随的轮询线程。
      *
-     * 一轮只做「90 格像素采样 + 帧差」（几毫秒），**不跑 YOLO 模型**，
+     * 一轮只做「90 格像素采样 + 帧差」（几毫秒），**不跑整盘 NCC/OCR/MLP 识别**，
      * 所以可以做到 100ms 一轮。整盘识别只在用户点「分」时发生一次，
      * 那次识别顺便建立参考库（[liveRefs]），之后逐手判定全靠它。
      *
@@ -1527,8 +1527,7 @@ class OverlayService : Service() {
             misaligned = false,
             sideToMove = sideToMove,
             sideReason = "实时跟随：按走子顺序推断",
-            gridFit = snapshot.gridFit,
-        )
+                    )
     }
 
     /**
@@ -1693,7 +1692,7 @@ class OverlayService : Service() {
     private fun recognizeFrameAndAdvance(
         frame: Bitmap,
         recognized: Pair<Recognition, Calibration>?,
-        det: YoloDetector,
+        det: TemplateDetector,
         candidates: List<Calibration>,
         capture: ScreenCaptureService,
         started: Long,
@@ -1730,7 +1729,7 @@ class OverlayService : Service() {
 
         // 明显不可信的盘面绝不喂给引擎
         if (result.occupied().isEmpty() ||
-            result.alignmentMean() < YoloDetector.MIN_ALIGN ||
+            result.alignmentMean() < TemplateDetector.MIN_ALIGN ||
             result.misaligned ||
             Fen.playableReason(result.board) != null ||
             !Rules.hasLegalMoves(result.board, result.sideToMove)
@@ -2121,7 +2120,7 @@ class OverlayService : Service() {
      */
     private fun recognizeBoardLoop(
         frame: Bitmap,
-        det: YoloDetector,
+        det: TemplateDetector,
         candidates: List<Calibration>,
     ): Pair<Recognition, Calibration>? {
         var bestScore = -1f
@@ -2129,7 +2128,7 @@ class OverlayService : Service() {
         var used = candidates.first()
         for (cal in candidates) {
             if (!recognitionRunning) return null
-            val r = YoloRecognizer.recognize(
+            val r = BoardRecognizer.recognize(
                 frame, cal, det,
                 // 实时识别的轮次由走子变化推进，不再让「强制轮走方」覆盖识别。
                 settings.playerSide, AnalysisSettings.SIDE_AUTO,
@@ -2150,7 +2149,7 @@ class OverlayService : Service() {
         val current = best
         val needsRefine = current == null ||
             current.occupied().isEmpty() ||
-            current.alignmentMean() < YoloDetector.MIN_ALIGN ||
+            current.alignmentMean() < TemplateDetector.MIN_ALIGN ||
             current.misaligned ||
             Fen.playableReason(current.board) != null
         if (needsRefine) {
@@ -2163,7 +2162,7 @@ class OverlayService : Service() {
                 )
             }.getOrNull()
             if (refined != null && refined.reason == null && refined.calibration != used) {
-                val r = YoloRecognizer.recognize(
+                val r = BoardRecognizer.recognize(
                     frame, refined.calibration, det,
                     settings.playerSide, AnalysisSettings.SIDE_AUTO,
                     checkScene = false,
@@ -2392,8 +2391,7 @@ class OverlayService : Service() {
                 sideSummary(recognition, sideToMove, perspective) +
                     if (opponentHint) " · 对方" else " · 自动",
                 cells = recognition.cells,
-                fit = recognition.gridFit,
-                orange = opponentHint,
+                                orange = opponentHint,
             )
             if (settings.trackingMode == TrackingMode.RECOGNITION) {
                 startHintWatch(recognition, calibration)
@@ -2524,8 +2522,7 @@ class OverlayService : Service() {
             sideSummary(recognition, sideToMove, perspective) +
                 if (opponentHint) " · 对方" else " · 自动",
             cells = recognition.cells,
-            fit = recognition.gridFit,
-            orange = opponentHint,
+                        orange = opponentHint,
         )
         if (settings.trackingMode == TrackingMode.RECOGNITION) {
             startHintWatch(recognition, calibration)
@@ -2537,17 +2534,17 @@ class OverlayService : Service() {
     /**
      * 取当前游戏的检测器（带缓存）。
      *
-     * 与旧版的 `ensureTemplates` 对应，但 YOLO 端每个游戏是一套**模型权重**：
-     * 切换游戏必须重载，否则会拿天天象棋的模型去认 JJ 的棋子。
+     * 每个游戏是一套独立模板（JJ 还关闭了兵种 MLP）：切换游戏必须重载，
+     * 否则会拿天天象棋的模板去认 JJ 的棋子。
      */
-    private fun ensureDetector(): YoloDetector? {
+    private fun ensureDetector(): TemplateDetector? {
         val source = settings.gameSource
         detector?.let { if (detectorSource == source) return it }
         synchronized(this) {
             detector?.let { if (detectorSource == source) return it }
             // 换游戏时先把旧模型从原生内存里释放，避免两套权重同时驻留。
             detector?.release()
-            val loaded = YoloDetector.forSource(this, source)?.also { it.load() }
+            val loaded = TemplateDetector.forSource(this, source)?.also { it.load() }
             detector = loaded
             detectorSource = source
             return loaded
@@ -2880,7 +2877,7 @@ class OverlayService : Service() {
                     Fen.playableReason(previous.board) == null
                 ) {
                     val incremental = runCatching {
-                        YoloRecognizer.recognize(
+                        BoardRecognizer.recognize(
                             frame, previousCal, det,
                             settings.playerSide, settings.forcedSideToMove,
                             checkScene = false, prior = previous,
@@ -2909,7 +2906,7 @@ class OverlayService : Service() {
                     var bestScore = -1f
                     for (cal in candidates) {
                         if (cancelRequested || token != analysisToken) return@Thread
-                        val r = YoloRecognizer.recognize(
+                        val r = BoardRecognizer.recognize(
                             frame, cal, det,
                             settings.playerSide, settings.forcedSideToMove,
                             checkScene = false,
@@ -2956,7 +2953,7 @@ class OverlayService : Service() {
                 var first = recognition
                 val needsRefine = first == null ||
                     first.occupied().isEmpty() ||
-                    first.alignmentMean() < YoloDetector.MIN_ALIGN ||
+                    first.alignmentMean() < TemplateDetector.MIN_ALIGN ||
                     first.misaligned ||
                     Fen.playableReason(first.board) != null
                 if (needsRefine) {
@@ -2981,7 +2978,7 @@ class OverlayService : Service() {
                     if (refined != null && refined.reason == null &&
                         refined.calibration != usedCalibration
                     ) {
-                        val r = YoloRecognizer.recognize(
+                        val r = BoardRecognizer.recognize(
                             frame, refined.calibration, det,
                             settings.playerSide, settings.forcedSideToMove,
                             checkScene = false,
@@ -3024,7 +3021,7 @@ class OverlayService : Service() {
                     return@Thread
                 }
 
-                // 场景检查（偏暗/遮挡）由 YoloRecognizer 写进 issues，
+                // 场景检查（偏暗/遮挡）由 BoardRecognizer 写进 issues，
                 // 这里不单独再扫一遍整屏像素——下面统一处理 issues。
 
                 val result = recognition ?: return@Thread
@@ -3042,7 +3039,7 @@ class OverlayService : Service() {
                 // 这次手动分析已经出过着法，别让跟随立刻又自动跑一遍。
                 autoAnalysisKey = Fen.serialize(result.board, result.sideToMove)
                 // 用这张干净帧为本盘建立「棋子参考库」：之后逐手判定只比字形，
-                // 不再跑 YOLO 模型。这一帧是摘掉悬浮层后抓的，没被标注污染。
+                // 不再重跑整盘 NCC/OCR/MLP 识别。这一帧是摘掉悬浮层后抓的，没被标注污染。
                 liveRefs = null
                 runCatching {
                     val cleanProbe = settings.gameSource.probeFrame(frame, usedCalibration)
@@ -3052,7 +3049,7 @@ class OverlayService : Service() {
                 overlayExtra = false
 
                 dumpDiagnostics(frame, usedCalibration, result, settings)
-                // 轮走方由 YoloRecognizer 已经推断好，直接用它的结论。
+                // 轮走方由 BoardRecognizer 已经推断好，直接用它的结论。
                 val sideGuess = SideGuess(result.sideToMove, result.sideReason)
 
                 // 先立刻把识别结论画出来：即使后面引擎失败，用户也能看到状态
@@ -3068,8 +3065,7 @@ class OverlayService : Service() {
                             usedCalibration, result.flipped, null, emptyList(), "",
                             earlyNotice,
                             cells = result.cells,
-                            fit = result.gridFit,
-                        )
+                                                    )
                     }
                 }
 
@@ -3091,8 +3087,7 @@ class OverlayService : Service() {
                                 usedCalibration, result.flipped, null, emptyList(), "",
                                 "识别不可靠：$gridIssue",
                                 cells = result.cells,
-                                fit = result.gridFit,
-                            )
+                                                            )
                         }
                     }
                     return@Thread
@@ -3110,8 +3105,7 @@ class OverlayService : Service() {
                                 usedCalibration, result.flipped, null, emptyList(), "",
                                 "识别不可靠：$sceneIssue",
                                 cells = result.cells,
-                                fit = result.gridFit,
-                            )
+                                                            )
                         }
                     }
                     return@Thread
@@ -3126,8 +3120,7 @@ class OverlayService : Service() {
                                 usedCalibration, result.flipped, null, emptyList(), "",
                                 "识别不可靠：$playableReason",
                                 cells = result.cells,
-                                fit = result.gridFit,
-                            )
+                                                            )
                         }
                     }
                     return@Thread
@@ -3140,8 +3133,7 @@ class OverlayService : Service() {
                                 usedCalibration, result.flipped, null, emptyList(), "",
                                 "${who}方无合法着法（死局）",
                                 cells = result.cells,
-                                fit = result.gridFit,
-                            )
+                                                            )
                         }
                     }
                     return@Thread
@@ -3279,8 +3271,7 @@ class OverlayService : Service() {
                             // 箭头出来了，逐格「棋名 + 置信度」也一起重设，
                             // 保证任何一条分支都不会把标注弄丢。
                             cells = result.cells,
-                            fit = result.gridFit,
-                        )
+                                                    )
                     }
                 }
             } catch (t: Throwable) {

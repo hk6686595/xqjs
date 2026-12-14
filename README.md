@@ -445,22 +445,22 @@ v0.12.0 起，App 可把使用统计与象棋日志同步到 [MantleDB](https://
 - **分发**：这类应用不适合上架 Google Play，建议侧载。
 - 引擎为 GPL-3.0，随包保留 `Copying.txt` / `NNUE-License.md` 并公开源码。
 
-## 非算法层已对齐 Yolo 端 v0.7.35
+## 非算法层与 Yolo 端的关系
 
-除识别算法外，本项目的界面与流程已整体同步到同目录下的 `安卓Yolo端`：
+本项目的界面与流程早期同步自同目录下的 `安卓Yolo端`（v0.7.35），但**识别算法从
+未使用 YOLO**：识别核心一直是 `Recognizer` / `TemplateSet` / `PieceNet` /
+`GlyphOcr` / `CalibrationRefiner` 的「模板 NCC + 笔画 OCR + MLP 概率融合」。
 
-- **同步内容**：`core/`（规则内核，含三个修复通道）、`engine/`（皮卡鱼/象眼）、
-  `service/`（抓屏）、`overlay/`（悬浮层与提示画布）、`ui/`（主界面/定标/设置/自测）、
-  `AndroidManifest.xml`。
-- **保留不变**：识别核心 `Recognizer` / `TemplateSet` / `PieceNet` / `GlyphOcr` /
-  `CalibrationRefiner`，仍是「模板 NCC + 笔画 OCR + MLP 概率融合」。
-- **适配壳**：`capture/YoloDetector.kt` 与 `capture/YoloRecognizer.kt` 保留 Yolo 端
-  的同名 API，内部改为驱动模板识别器。这样悬浮层等上层代码无需改动。
-  - 模板识别按定标取样，网格偏了会认不准；因此 `YoloDetector.recognize()` 在结果
-    明显不可信（有子格 < 8 或对齐均值 < 0.55）时自动做一次对齐搜索。
-  - `GridFit` 恒为单位变换（模板方案没有「框心系统性偏移」），绘制层直接用定标换算。
+- **历史适配壳已正名**：原先为对齐 Yolo 端入口而保留的 `YoloDetector` /
+  `YoloRecognizer` 两个类，已重命名为 `TemplateDetector` / `BoardRecognizer`。
+  `TemplateDetector` 持有某一游戏的模板集与识别/精修入口，`BoardRecognizer` 是
+  转调它的薄封装；悬浮层等上层只依赖这两个名字。
+  - 模板识别按定标取样，网格偏了会认不准；因此 `TemplateDetector.recognize()` 在
+    结果明显不可信（有子格 < 8 或对齐均值 < 0.55）时，由调用方决定是否做一次对齐搜索。
+  - 模板方案没有检测框回归，也就没有「框心系统性偏移」；历史上恒为单位变换的
+    `GridFit` 透传已整体移除，绘制层直接用定标换算。
 - **与 Yolo 端的已知差异**：
   1. 自测页判定门槛是「识别到的棋子数 ≥ 24」，不是原生检测框数。
-  2. 「规则纠正」的逐格橙色标记（`CellGuess.originalPiece`）暂不填，因为模板
-     识别器的修复在内部完成、未回传原始类别。
-  3. `applicationId` 仍为 `com.xq.assist`、版本 `0.5.1`，可与 Yolo 端并存安装。
+  2. 「规则纠正」的逐格橙色标记（`CellGuess.originalPiece`）目前只在部分修复路径
+     回传原始类别。
+  3. `applicationId` 为 `com.xq.assist`，可与 Yolo 端并存安装。
